@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { ResponseInput } from 'openai/resources/responses/responses';
-import type { ConsoleEvent, Mode } from '../shared/types.ts';
+import type { ConsoleEvent, Mode, SessionOptions, VideoSource } from '../shared/types.ts';
 import type { Settings } from './config.ts';
 import type { Gateway, Sideband } from './openai.ts';
-import { executeTool, toolDefinitions } from './catalog.ts';
+import type { SessionTools } from './tools.ts';
+import { UsageMeter } from './usage.ts';
 import { publicError, SampleError } from './errors.ts';
 import {
-  BACKEND_INSTRUCTIONS,
   TranscriptLedger,
   boundFunctionOutputs,
   commentaryAppends,
@@ -16,10 +16,14 @@ import {
 } from './protocol.ts';
 import type { FunctionOutput, WireEvent } from './protocol.ts';
 
-const MAX_DELEGATIONS = 8;
-const MAX_TOOL_CALLS = 24;
+const MAX_DELEGATIONS = 128;
 const MAX_TOOL_ROUNDS = 3;
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+interface ToolRequest {
+  call_id: string;
+  name: string;
+  arguments: string;
+}
+type ToolEvent = Extract<ConsoleEvent, { type: 'tool' }>;
 const text = (value: unknown, max = 512) => (typeof value === 'string' ? value.slice(0, max) : '');
 const number = (value: unknown) =>
   typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
@@ -28,9 +32,13 @@ export class LiveSession {
   readonly id = randomUUID();
   readonly owner: string;
   readonly mode: Mode;
-  readonly startedAt = Date.now();
+  private startedAt = 0;
   readonly settings: Settings;
   readonly gateway: Gateway;
+  private options: SessionOptions;
+  private tools: SessionTools;
+  private meter?: UsageMeter;
+  private videoSource: VideoSource | null = null;
   private upstreamId = '';
   private creationRejected = false;
   private sideband?: Sideband;
@@ -43,33 +51,43 @@ export class LiveSession {
   private calls = new Set<string>();
   private responseIds = new Map<string, string>();
   private completedResponses = new Set<string>();
-  private pending = new Map<string, FunctionOutput[]>();
+  // Active work also includes local tools and queued jobs, which do not accrue
+  // model tokens. Track only requests whose backend usage is still outstanding.
+  private awaitingUsage = new Set<string>();
+  private pending = new Map<string, ToolRequest[]>();
+  private running = new Map<string, ToolEvent>();
   private rounds = new Map<string, number>();
-  private jobs = new Set<Promise<void>>();
   private queue: Promise<void> = Promise.resolve();
   private abort = new AbortController();
   private starting = true;
   private closing = false;
   private terminal = false;
-  private closeRequested = false;
-  private seconds = 0;
-  private inputTokens = 0;
-  private outputTokens = 0;
+  private stopReason = '';
   private lastHeartbeat = Date.now();
   private connected = false;
   private lifetime?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
-  private stopPromise?: Promise<Extract<ConsoleEvent, { type: 'closed' }>>;
+  private cleanupTools?: Promise<void>;
+  private hangupRequest?: Promise<void>;
   private resolveTerminal!: (event: Extract<ConsoleEvent, { type: 'closed' }>) => void;
   readonly done = new Promise<Extract<ConsoleEvent, { type: 'closed' }>>((resolve) => {
     this.resolveTerminal = resolve;
   });
 
-  constructor(owner: string, mode: Mode, settings: Settings, gateway: Gateway) {
+  constructor(
+    owner: string,
+    mode: Mode,
+    settings: Settings,
+    gateway: Gateway,
+    options: SessionOptions,
+    tools: SessionTools,
+  ) {
     this.owner = owner;
     this.mode = mode;
     this.settings = settings;
     this.gateway = gateway;
+    this.options = options;
+    this.tools = tools;
   }
   get rejectedBeforeCreation() {
     return this.creationRejected;
@@ -82,17 +100,23 @@ export class LiveSession {
   }
 
   async start(sdp: string): Promise<string> {
+    let attempted = false;
     try {
+      await this.tools.open(this.abort.signal);
+      this.abort.signal.throwIfAborted();
+      attempted = true;
       const created = await this.gateway.create(
-        sessionConfiguration(this.mode, this.settings.backendModel),
+        sessionConfiguration(this.mode, this.settings.backendModel, this.options, this.tools.definitions),
         sdp,
       );
       this.upstreamId = created.session.id;
-      if (this.closeRequested) {
-        await this.gateway.hangup(this.upstreamId).catch(() => undefined);
-        this.finish(false, 'Startup cancelled before a final event could be observed.');
-        throw new SampleError(409, 'start_cancelled', 'Session startup was cancelled.');
-      }
+      this.startedAt = Date.now();
+      this.meter = new UsageMeter(this.settings.prices);
+      this.abort.signal.throwIfAborted();
+      this.lifetime = setTimeout(
+        () => void this.stop('Session time limit reached'),
+        this.options.maxSessionSeconds * 1000,
+      );
       this.sideband = await this.gateway.attach(
         this.upstreamId,
         (value) => this.receive(value),
@@ -107,38 +131,39 @@ export class LiveSession {
         this.sideband.close();
         throw new SampleError(409, 'start_cancelled', 'Session ended during startup.');
       }
-      if (this.closeRequested) {
+      if (this.closing) {
         throw new SampleError(409, 'start_cancelled', 'Session startup was cancelled.');
       }
       this.lastHeartbeat = Date.now();
+      const { maxSessionSeconds, maxToolCalls, budgetUsd } = this.options;
       this.emit({
         type: 'ready',
         mode: this.mode,
         startedAt: this.startedAt,
-        maxSessionSeconds: this.settings.maxSessionSeconds,
+        limits: { maxSessionSeconds, maxToolCalls, budgetUsd },
       });
-      this.lifetime = setTimeout(
-        () => void this.stop('Session time limit reached'),
-        this.settings.maxSessionSeconds * 1000,
-      );
+      if (!this.publishUsage()) throw new SampleError(409, 'start_cancelled', this.stopReason);
       this.heartbeat = setInterval(() => {
+        this.publishUsage();
         if (Date.now() - this.lastHeartbeat > 15000)
           void this.stop(this.connected ? 'Browser connection lost' : 'Browser did not connect');
-      }, 3000);
+      }, 500);
       return created.transport.sdp;
     } catch (error) {
       const status = record(error).status;
       this.creationRejected =
-        !this.upstreamId && typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
-      if (this.creationRejected) {
+        !attempted ||
+        (!this.upstreamId && typeof status === 'number' && status >= 400 && status < 500 && status !== 408);
+      if (this.creationRejected && attempted) {
         const code = record(error).code;
         const safeCode = typeof code === 'string' && /^[a-z_]{1,80}$/.test(code) ? code : 'unknown';
         console.warn(`Live session creation rejected (HTTP ${status}; ${safeCode}).`);
       }
       if (!this.terminal) {
-        if (this.upstreamId) await this.gateway.hangup(this.upstreamId).catch(() => undefined);
+        if (this.upstreamId) await this.hangup();
         this.finish(false, 'Session setup did not complete. Final usage is unavailable.');
       }
+      if (this.stopReason) throw new SampleError(409, 'start_cancelled', this.stopReason);
       throw error;
     } finally {
       this.starting = false;
@@ -162,9 +187,16 @@ export class LiveSession {
   beat() {
     this.lastHeartbeat = Date.now();
   }
-  cancelStart() {
-    this.closeRequested = true;
-    if (this.sideband) void this.stop('Startup cancelled');
+  video(source: VideoSource | null) {
+    if (this.terminal || this.closing || this.starting || this.videoSource === source) return;
+    this.meter?.video(source !== null);
+    this.videoSource = source;
+    if (!this.publishUsage()) return;
+    // Never forward arbitrary browser instructions to the trusted sideband.
+    const content = source
+      ? `The caller is sharing a ${source}. Use only new frames for the current view. Do not announce this change.`
+      : 'Video sharing stopped. Earlier frames are no longer current. Do not announce this change.';
+    this.send(event('session.instructions.append', { delegation_id: null, content }));
   }
   private emit(value: ConsoleEvent) {
     this.history.push(value);
@@ -180,12 +212,13 @@ export class LiveSession {
     this.sideband.send(value);
   }
   private publishUsage() {
-    this.emit({
-      type: 'usage',
-      seconds: this.seconds,
-      inputTokens: this.inputTokens,
-      outputTokens: this.outputTokens,
-    });
+    if (!this.meter || this.terminal || this.closing) return false;
+    const usage = this.meter.snapshot(this.calls.size);
+    this.emit({ type: 'usage', usage });
+    if (usage.estimatedUsd >= this.options.budgetUsd) void this.stop('Session budget reached');
+    else if (usage.seconds >= this.options.maxSessionSeconds) void this.stop('Session time limit reached');
+    else if (usage.incomplete) void this.stop('Backend usage unavailable. Budget tracking interrupted');
+    return !this.closing;
   }
 
   // Only this trusted sideband executes tools. Primary data-channel events are
@@ -204,20 +237,15 @@ export class LiveSession {
       if (this.seenEvents.size > 2048) this.seenEvents.delete(this.seenEvents.values().next().value!);
     }
     if (value.type === 'session.closed') {
-      const usage = record(value.usage);
-      if (typeof usage.seconds === 'number' && Number.isFinite(usage.seconds) && usage.seconds >= 0)
-        this.seconds = usage.seconds;
-      this.finish(
-        typeof usage.seconds === 'number' && Number.isFinite(usage.seconds) && usage.seconds >= 0,
-        text(value.reason) || 'Session closed',
-      );
+      this.finish(this.meter?.live(value.usage, true) ?? false, text(value.reason) || 'Session closed');
       return;
     }
     if (value.type === 'session.usage.updated') {
-      this.seconds = Math.max(this.seconds, number(record(value.usage).seconds));
+      this.meter?.live(value.usage);
       this.publishUsage();
       return;
     }
+    if (this.closing && value.type !== 'response.event') return;
     if (value.type === 'session.input_transcript.delta' || value.type === 'session.output_transcript.delta') {
       const role = value.type === 'session.input_transcript.delta' ? 'user' : 'assistant';
       const delta = text(value.delta, 4000),
@@ -230,11 +258,16 @@ export class LiveSession {
     if (value.type === 'error') {
       const e = record(value.error);
       this.emit(publicError(e));
+      if (e.code === 'responses_validation_failed') {
+        void this.stop('Backend configuration rejected');
+        return;
+      }
       if (
         [
           'session_finalization_failed',
           'response_input_buffer_full',
           'function_call_outputs_required',
+          'tool_outputs_required',
         ].includes(text(e.code))
       )
         void this.stop('Protocol finalization failed');
@@ -250,6 +283,7 @@ export class LiveSession {
       }
       this.delegations.add(delegationId);
       this.active.add(delegationId);
+      if (this.mode === 'responses') this.awaitingUsage.add(delegationId);
       if (typeof d.response_id === 'string') this.responseIds.set(d.response_id, delegationId);
       this.emit({
         type: 'delegation',
@@ -267,46 +301,74 @@ export class LiveSession {
         const context = this.ledger.context();
         const job = this.queue.then(() => this.runBackend(delegationId, context));
         this.queue = job.catch(() => undefined);
-        this.jobs.add(job);
-        void job.finally(() => this.jobs.delete(job)).catch(() => undefined);
       }
       return;
     }
     if (value.type === 'response.event' && this.mode === 'responses') this.receiveResponse(value);
   }
 
-  private tool(delegationId: string, callId: string, name: string, args: string): FunctionOutput | undefined {
-    if (!callId || this.calls.has(callId)) return;
-    this.calls.add(callId);
-    let result: unknown,
-      argumentsValue: unknown = {};
-    try {
-      if (this.calls.size > MAX_TOOL_CALLS) throw new Error('Tool-call limit reached.');
-      const executed = executeTool(name, args);
-      result = executed.result;
-      argumentsValue = executed.arguments;
-      this.emit({
+  private async runTools(delegationId: string, requests: ToolRequest[]) {
+    const outputs: FunctionOutput[] = [];
+    for (const request of requests) {
+      const { call_id: id, name, arguments: raw } = request;
+      if (!this.publishUsage()) return;
+      if (!id || this.calls.has(id)) {
+        void this.stop('Duplicate or missing tool call ID');
+        return;
+      }
+      if (this.calls.size >= this.options.maxToolCalls) {
+        void this.stop('Tool call limit reached');
+        return;
+      }
+      // Reserve before any await. Invalid and failed calls also consume one slot.
+      this.calls.add(id);
+      const tool = this.tools.get(name);
+      let args: Record<string, unknown> | undefined;
+      try {
+        if (typeof raw === 'string' && Buffer.byteLength(raw) <= 16 * 1024) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+        }
+      } catch {
+        /* Rejected below. Never pass malformed JSON to a tool. */
+      }
+      const start = performance.now();
+      const progress: ToolEvent = {
         type: 'tool',
-        id: callId,
+        id,
         delegationId,
-        name,
-        arguments: argumentsValue,
-        result,
-        status: 'completed',
-      });
-    } catch {
-      result = { error: 'Tool request was rejected by the sample permission or argument limits.' };
+        name: tool?.name ?? name.slice(0, 80),
+        server: tool?.server ?? 'Not enabled',
+        arguments: args ?? {},
+        result: null,
+        status: 'running',
+        startedAt: Date.now(),
+        durationMs: null,
+      };
+      this.running.set(id, progress);
+      this.emit(progress);
+      let result: unknown = { error: 'Tool is disabled or arguments are invalid.' };
+      let failed = true;
+      if (tool && args) {
+        try {
+          const response = await tool.run(args, this.abort.signal);
+          result = response.result;
+          failed = Boolean(response.failed);
+        } catch {
+          result = { error: 'Tool failed, timed out or rejected the arguments.' };
+        }
+      }
+      if (!this.running.delete(id)) return;
       this.emit({
-        type: 'tool',
-        id: callId,
-        delegationId,
-        name: name.slice(0, 80),
-        arguments: {},
+        ...progress,
         result,
-        status: 'failed',
+        status: failed ? 'failed' : 'completed',
+        durationMs: performance.now() - start,
       });
+      outputs.push({ type: 'function_call_output', call_id: id, output: JSON.stringify(result) });
     }
-    return { type: 'function_call_output', call_id: callId, output: JSON.stringify(result) };
+    if (!this.publishUsage()) return;
+    return boundFunctionOutputs(outputs);
   }
 
   private receiveResponse(envelope: WireEvent) {
@@ -315,61 +377,68 @@ export class LiveSession {
     const responseId = text(response.id) || text(inner.response_id);
     const delegationId = text(envelope.delegation_id) || this.responseIds.get(responseId) || '';
     if (!delegationId || !this.delegations.has(delegationId)) {
-      if (inner.type === 'response.output_item.done' && record(inner.item).type === 'function_call') {
-        this.emit(publicError(new Error('Uncorrelated tool call')));
+      if (inner.type === 'response.output_item.done' && record(inner.item).type === 'function_call')
         void this.stop('Cannot correlate backend tool work');
-      }
       return;
     }
+    if (responseId && this.completedResponses.has(responseId)) return;
     if (responseId) this.responseIds.set(responseId, delegationId);
-    if (inner.type === 'response.output_item.done') {
-      const item = record(inner.item);
-      if (item.type === 'function_call') {
-        const output = this.tool(
-          delegationId,
-          text(item.call_id),
-          text(item.name),
-          text(item.arguments, 4096),
-        );
-        if (output) this.pending.set(delegationId, [...(this.pending.get(delegationId) || []), output]);
-      }
+    const requests = this.pending.get(delegationId) || [];
+    const collect = (value: unknown) => {
+      const item = record(value);
+      if (item.type !== 'function_call') return;
+      const call_id = text(item.call_id);
+      if (requests.some((call) => call.call_id === call_id)) return;
+      requests.push({ call_id, name: text(item.name), arguments: text(item.arguments, 16 * 1024 + 1) });
+    };
+    if (inner.type === 'response.output_item.done' && !this.closing) {
+      collect(inner.item);
+      this.pending.set(delegationId, requests);
     }
-    if (inner.type === 'response.output_text.done')
+    if (inner.type === 'response.output_text.done' && !this.closing)
       this.emit({ type: 'backend_text', id: delegationId, text: text(inner.text, 2400) });
-    if (inner.type === 'response.completed') {
-      if (responseId && this.completedResponses.has(responseId)) return;
-      if (responseId) this.completedResponses.add(responseId);
-      const usage = record(response.usage);
-      this.inputTokens += number(usage.input_tokens);
-      this.outputTokens += number(usage.output_tokens);
-      this.publishUsage();
-      const outputs = this.pending.get(delegationId) || [];
-      this.pending.delete(delegationId);
-      if (outputs.length) {
-        const round = (this.rounds.get(delegationId) || 0) + 1;
-        this.rounds.set(delegationId, round);
-        if (round > MAX_TOOL_ROUNDS) {
-          this.failed(delegationId);
-          void this.stop('Tool-round limit reached');
-          return;
-        }
-        try {
-          for (const item of boundFunctionOutputs(outputs))
-            this.send(event('response.item.create', { item }));
-          // The whole function-output batch must precede the one continuation.
-          this.send(event('response.create'));
-        } catch {
-          this.failed(delegationId);
-          void this.stop('Tool continuation failed');
-        }
-      } else this.completed(delegationId);
-    }
-    if (['response.failed', 'response.incomplete', 'response.error'].includes(text(inner.type))) {
+    if (
+      !['response.completed', 'response.failed', 'response.incomplete', 'response.error'].includes(
+        text(inner.type),
+      )
+    )
+      return;
+    if (responseId) this.completedResponses.add(responseId);
+    this.pending.delete(delegationId);
+    this.awaitingUsage.delete(delegationId);
+    this.meter?.backend(response.usage);
+    // Account for the response before allowing any of its function calls to run.
+    if (!this.publishUsage() || !this.active.has(delegationId)) return;
+    if (inner.type !== 'response.completed') {
       this.failed(delegationId);
       this.emit(publicError(new Error('Backend failed')));
+      return;
     }
+    if (Array.isArray(response.output)) response.output.forEach(collect);
+    if (!requests.length) {
+      this.completed(delegationId);
+      return;
+    }
+    const round = (this.rounds.get(delegationId) || 0) + 1;
+    this.rounds.set(delegationId, round);
+    if (round > MAX_TOOL_ROUNDS) {
+      void this.stop('Tool round limit reached');
+      return;
+    }
+    this.queue = this.queue
+      .then(async () => {
+        if (!this.active.has(delegationId) || this.closing) return;
+        const outputs = await this.runTools(delegationId, requests);
+        if (!outputs || this.closing || this.terminal) return;
+        for (const item of outputs) this.send(event('response.item.create', { item }));
+        this.awaitingUsage.add(delegationId);
+        this.send(event('response.create'));
+      })
+      .catch(() => {
+        this.failed(delegationId);
+        void this.stop('Tool continuation failed');
+      });
   }
-
   private async runBackend(delegationId: string, context: string) {
     try {
       if (this.abort.signal.aborted || this.terminal) return;
@@ -380,13 +449,16 @@ export class LiveSession {
         },
       ];
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+        if (!this.publishUsage()) return;
+        const tools = this.tools.definitions;
+        this.awaitingUsage.add(delegationId);
         const response = await this.gateway.client.responses.create(
           {
             model: this.settings.backendModel,
-            instructions: BACKEND_INSTRUCTIONS,
+            instructions: this.options.backendInstructions,
             input,
-            tools: toolDefinitions,
-            tool_choice: 'auto',
+            tools,
+            tool_choice: tools.length ? 'auto' : 'none',
             parallel_tool_calls: false,
             max_output_tokens: 512,
             store: false,
@@ -395,9 +467,9 @@ export class LiveSession {
           { signal: this.abort.signal, timeout: 25000, maxRetries: 0 },
         );
         if (this.terminal) return;
-        this.inputTokens += response.usage?.input_tokens || 0;
-        this.outputTokens += response.usage?.output_tokens || 0;
-        this.publishUsage();
+        this.awaitingUsage.delete(delegationId);
+        this.meter?.backend(response.usage);
+        if (!this.publishUsage()) return;
         if (response.status !== 'completed') throw new Error('Backend response incomplete.');
         const calls = response.output.filter((item) => item.type === 'function_call');
         if (!calls.length) {
@@ -414,19 +486,21 @@ export class LiveSession {
             input.push(item);
           else throw new Error('Unexpected backend output type.');
         }
-        const outputs = calls
-          .map((call) => this.tool(delegationId, call.call_id, call.name, call.arguments))
-          .filter((item): item is FunctionOutput => Boolean(item));
-        if (outputs.length !== calls.length) throw new Error('Duplicate backend tool call.');
-        input.push(...boundFunctionOutputs(outputs));
+        const outputs = await this.runTools(delegationId, calls);
+        if (!outputs || this.closing || this.terminal) return;
+        input.push(...outputs);
       }
     } catch (error) {
       if (!this.terminal && !this.closing) {
         this.emit(publicError(error));
+        if (this.awaitingUsage.has(delegationId)) {
+          void this.stop('Backend usage unavailable. Budget tracking interrupted');
+          return;
+        }
         try {
           for (const append of commentaryAppends(
             delegationId,
-            'The catalog lookup could not be completed. Please try again or end this session.',
+            'The backend request could not be completed. Please try again or end this session.',
           ))
             this.send(append);
         } catch {
@@ -443,11 +517,11 @@ export class LiveSession {
       id,
       mode: this.mode,
       status: 'completed',
-      detail: 'Backend work completed; Live can explain the result.',
+      detail: 'Backend work completed.',
     });
   }
   private failed(id: string) {
-    this.active.delete(id);
+    if (!this.active.delete(id)) return;
     if (!this.terminal)
       this.emit({
         type: 'delegation',
@@ -458,24 +532,49 @@ export class LiveSession {
       });
   }
 
-  stop(reason = 'Stop requested') {
-    this.closeRequested = true;
-    if (this.terminal || this.starting) return this.done;
-    if (this.stopPromise) return this.stopPromise;
-    this.stopPromise = this.close(reason);
-    return this.stopPromise;
-  }
-  private async close(reason: string) {
-    this.closing = true;
-    this.emit({ type: 'closing', reason });
-    const drainUntil = Date.now() + 8000;
-    while (this.active.size && !this.terminal && Date.now() < drainUntil) await delay(50);
+  private cancelWork() {
+    clearTimeout(this.lifetime);
+    clearInterval(this.heartbeat);
     this.abort.abort();
-    if (this.terminal) return this.done;
+    this.meter?.video(false);
+    for (const tool of this.running.values()) {
+      this.emit({
+        ...tool,
+        status: 'failed',
+        durationMs: Math.max(0, Date.now() - tool.startedAt),
+        result: { error: 'Session ended while the tool was running. Its external outcome is unknown.' },
+      });
+    }
+    this.running.clear();
+    for (const id of this.active) this.failed(id);
+    this.pending.clear();
+  }
+  private hangup() {
+    this.hangupRequest ??= this.gateway.hangup(this.upstreamId).catch(() => undefined);
+    return this.hangupRequest;
+  }
+  stop(reason = 'Stop requested') {
+    if (this.terminal || this.closing) return this.done;
+    this.closing = true;
+    this.stopReason = reason;
+    this.emit({ type: 'closing', reason });
+    this.cancelWork();
+    if (!this.starting) {
+      this.cleanupTools = this.tools.close();
+      void this.close();
+    } else if (this.upstreamId) {
+      // Attachment can take longer than a short session limit.
+      void this.hangup();
+    }
+    return this.done;
+  }
+  private async close() {
     try {
       this.send(event('session.close'));
     } catch {
-      /* hangup is the bounded fallback */
+      await this.hangup();
+      this.finish(false, 'Could not request a graceful close.');
+      return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const completed = await Promise.race([
@@ -485,29 +584,25 @@ export class LiveSession {
       }),
     ]);
     clearTimeout(timer);
-    if (completed) return completed;
-    if (this.upstreamId) await this.gateway.hangup(this.upstreamId).catch(() => undefined);
-    this.finish(false, `${reason}. No final session.closed event was received; usage is incomplete.`);
-    return this.done;
+    if (completed || this.terminal) return;
+    if (this.upstreamId) await this.hangup();
+    this.finish(false, 'No final session.closed event was received.');
   }
   private finish(finalized: boolean, reason: string) {
     if (this.terminal) return;
+    this.cancelWork();
     this.terminal = true;
-    this.abort.abort();
-    clearTimeout(this.lifetime);
-    clearInterval(this.heartbeat);
+    const usage = this.meter?.snapshot(this.calls.size, finalized);
+    if (usage && (!finalized || this.awaitingUsage.size)) usage.incomplete = true;
     const value: Extract<ConsoleEvent, { type: 'closed' }> = {
       type: 'closed',
       finalized,
-      reason,
-      seconds: finalized ? this.seconds : null,
-      inputTokens: this.inputTokens,
-      outputTokens: this.outputTokens,
+      reason: this.stopReason || reason,
+      usage,
     };
     this.emit(value);
-    this.resolveTerminal(value);
     this.sideband?.close();
-    this.active.clear();
-    this.pending.clear();
+    this.cleanupTools ??= this.tools.close();
+    void this.cleanupTools.finally(() => this.resolveTerminal(value));
   }
 }

@@ -1,82 +1,116 @@
-# OpenAI Live Console
+# Live MCP Console
 
-A local voice console with a visible backend. Talk about a small fictional backpack catalog, see delegation and read-only tool activity, and follow the answer back to speech.
-
-The application targets `gpt-live-1` and requires an API project with access to Live WebRTC, sideband attachment, and the configured Responses model. Model metadata access alone does not establish transport access. End-to-end compatibility with `gpt-live-1` still needs verification; this repository is not a public-release approval.
+Talk to [GPT-Live-1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2) from a local browser, optionally show a camera, screen or window, and inspect the tools used to answer. The console connects to MCP servers over stdio or Streamable HTTP. It also includes a fictional, read-only backpack catalog for trying delegation without an MCP server.
 
 ## Run locally
 
-Use Node **24.15.0** and npm. API usage is billed separately from ChatGPT.
+Use Node **24.15.0** and npm. From the project root, install the dependencies and create local settings if you don't have them yet.
 
 ```sh
 nvm install
 nvm use
 npm ci
 cp .env.example .env
+cp mcp.example.json mcp.json
 ```
 
-Set `OPENAI_API_KEY` in `.env` using your editor. Keep it on the server; never put it in frontend code or a `VITE_` variable.
+In PowerShell, use `Copy-Item .env.example .env` and `Copy-Item mcp.example.json mcp.json`. The second file is optional. The example enables a local clock server and leaves the HTTP example disabled.
+
+Set `OPENAI_API_KEY` in `.env` for voice sessions. Keep this key on the server. Never put it in a `VITE_` variable. Your API project needs Live WebRTC, sideband access and a supported Responses backend. API usage is billed separately from ChatGPT.
 
 ```sh
 npm run doctor
 npm run dev
 ```
 
-Open **http://127.0.0.1:3000**. The exact host matters: the server rejects alternate hosts and cross-origin requests. Click **Start conversation**, allow the microphone, and try:
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The server checks the exact host and origin. The optional `doctor` check reads model metadata only. You can run `npm run dev`, inspect the tools and preview video without an OpenAI key. The console never silently substitutes another Live model.
 
-> Find me a backpack for a weekend trip under 120 dollars.
+1. In **Setup**, choose a delegation mode. Use **System prompts → Edit** to change the Live conversation prompt and the backend tool instructions separately. Specify when to delegate. Both prompts are limited to 8,000 characters.
+2. Choose **Load tools**, then enable the specific tools you want to use. For the clock example, enable `get_time` and ask “What time is it in Tokyo?” after starting. Without an MCP configuration, try “Find a weekend backpack under $120.” The sample catalog should return **Sample Backpack B** at **$95**.
+3. Set a time, tool call and estimated USD budget limit. Select **Start conversation** and grant microphone access. Use **Devices** for microphone, speaker, camera and volume settings. Device selection depends on browser support.
+4. Open **Activity** for the current session's backend requests and tool history. Expand a call to see the server, start time, duration, arguments, result and status. Select the usage panel for pricing and token details.
+5. Choose **End conversation** and wait for confirmation. Muting audio or stopping video leaves the voice session active. Check API usage if the console reports incomplete finalization.
 
-The expected catalog result is the fictional **Sample Backpack B**, priced at **$95**. All catalog names are generic sample placeholders, not backpack brands or model names. Headphones help avoid acoustic feedback. Use **End conversation** when finished and wait for a confirmed close. Muting the microphone or speaker does not stop billing.
+Setup choices are locked while a call is active. They stay in this tab until reload. Starting a new conversation resets its transcript and activity.
 
-`npm run doctor` only reads model metadata. It does not make a model inference call or test audio. The app does not silently select a different Live model when access fails.
+## Video sharing
 
-## Delegation modes
+Choose **Camera**, **Screen** or **Window**. Before a call, the video is a local preview. Starting a call with a preview sends that video after Live connects. During a call, choosing a source starts sharing immediately. **Stop sharing** keeps the microphone connected.
 
-| Mode            | Live owns                                            | This application owns                                                               |
-| --------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Managed by Live | Supplies context to the configured Responses backend | Validates and executes read-only tool calls, then submits results                   |
-| Managed by app  | Requests a backend handoff                           | Builds context, calls Responses, runs the bounded tool loop, and returns the result |
+Screen and window capture use the browser's own chooser with system audio disabled. Select the target yourself each time. **Window** accepts only a verified single window, so browsers that cannot identify the chosen surface may require **Screen** instead. Check the preview and keep private data out of view. The browser must support [WebRTC with H.264](https://developers.openai.com/api/docs/guides/voice-webrtc) for video. Voice can continue if video is unavailable.
 
-Both modes use the same three-product catalog and permission checks. Application-owned delegation demonstrates where you could add retrieval or orchestration. Neither mode can execute shell commands, place orders, or access customer accounts.
+## Configure MCP
 
-The browser handles microphone/speaker audio over WebRTC and displays normalized events from the local server. The server owns credentials, model configuration, tool permissions, and cleanup.
+Edit the server-side `mcp.json` or set `MCP_CONFIG_PATH` to a different local file. Restart the server and reload the page after file changes. Keep secrets in environment variables and keep private configurations out of source control and frontend directories.
 
-## Configuration and costs
-
-| Setting                | Default        | Scope                                                 |
-| ---------------------- | -------------- | ----------------------------------------------------- |
-| `OPENAI_API_KEY`       | Empty          | Server environment only                               |
-| `OPENAI_BACKEND_MODEL` | `gpt-5.4-mini` | Responses-compatible backend enabled for your project |
-| `MAX_SESSION_SECONDS`  | `180`          | Integer from 30 to 600                                |
-| `PORT`                 | `3000`         | Loopback port; host is always `127.0.0.1`             |
-
-Live audio duration and backend tokens are separate costs. The UI reports usage, not a dollar estimate. Consult [API pricing](https://openai.com/api/pricing/) and your project billing settings.
-
-The session duration guard includes additional bounded startup and finalization time; it is not a hard dollar cap. The sample permits one active session, six starts per minute, eight delegations, three tool rounds per delegation, and 24 unique tool calls. There is no automatic reconnect because it could create another billable session.
-
-HTTP(S) proxies and `NO_PROXY` are supported. Keep loopback traffic out of your proxy and never disable TLS verification. SOCKS/PAC proxies are not supported.
-
-## Development
-
-```sh
-npm run check       # Formatting, TypeScript, production build; no API calls
-npm run dev
-npm run build
-npm start           # Serve the built frontend, still local only
+```json
+{
+  "mcpServers": {
+    "clock": {
+      "command": "node",
+      "args": ["scripts/example-mcp.ts"],
+      "allowedTools": ["get_time", "list_time_zones"]
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
+      "timeoutMs": 20000,
+      "disabled": true
+    }
+  }
+}
 ```
 
-Dependencies are pinned in `package.json` and the lockfile. The application uses the official OpenAI Node SDK **7.9.0** for HTTP and Responses calls, with an application-owned WebSocket adapter for Live sideband events.
+- **stdio** uses `command`, optional `args`, `env` and `cwd`. The default working directory is the config file's directory. The MCP SDK passes a small set of system variables plus the explicit `env` entries. Commands must be trusted executables. Use separate argument strings.
+- **Streamable HTTP** uses `url` and optional `headers`. Replace the example URL, set `MCP_TOKEN` and remove `disabled` to use it. Prefer HTTPS for remote servers. Interactive OAuth and legacy HTTP+SSE endpoints are outside this console's scope.
+- The transport is inferred from `command` or `url`. Optional `type` values include `stdio`, `http` and `streamable-http`. `${NAME}` and `${env:NAME}` expand in argument strings, environment values, URLs and headers. Disabled servers are skipped.
+- Use `allowedTools` to restrict a server to listed MCP names. `disabledTools` excludes names even if listed. The UI can only narrow these permissions. `timeoutMs` defaults to 20,000 ms per call. Discovery has a 15-second ceiling.
+- **Load tools** starts local processes and contacts remote servers. Discovery connections are closed after listing. At session startup the server reconnects to selected servers and checks the selected definitions before creating a billable Live session. A changed tool must be refreshed and selected again.
+- The console accepts up to 32 enabled servers, 128 selected tools, 256 KiB of selected definitions and 16 KiB of arguments per call. It forwards bounded text and structured results. Embedded binary media, resource bodies and private MCP metadata are omitted.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the code layout and verification checklist. Use a current desktop browser with WebRTC and microphone support. Speaker-device selection varies by browser; use the playback-resume control if playback is blocked.
+External tools start unchecked. Enabled tools can run automatically and may read or change local or remote data. Read-only hints come from the tool provider. Verify the actual permissions, and prefer narrowly scoped credentials. Cancelling a request cannot undo an action that an external server has already performed.
 
-## Privacy and safety
+## Delegation and limits
 
-Keys stay on the server. The server enforces loopback binding, exact Host/Origin checks, a local session cookie, CSRF verification, ownership, and input limits. The browser cannot request arbitrary backend commands. These are sample safeguards, not multi-user authentication. **Do not expose the server through a tunnel or public reverse proxy.**
+| Mode            | How a request reaches the backend                                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Managed by Live | Live supplies context to Responses. The local server executes allowed function calls, submits their results and continues the response. |
+| Managed by app  | The local server sends recent transcript context to Responses, runs the tool loop and appends the answer to Live.                       |
 
-The app does not save audio or transcripts to disk. Transcripts and bounded event history remain in memory until cleared or expired. Copying a transcript is an explicit user action. OpenAI requests follow your project's data controls. The application-owned backend requests `store: false`; this is not a promise of zero retention.
+Use **Managed by Live** for tasks that require the backend to [see shared video frames](https://developers.openai.com/api/docs/guides/live-delegation). With **Managed by app**, GPT-Live still receives video, while the local server sends only transcript text and tool results to the backend.
 
-Missing final usage is labeled incomplete. A disconnected socket alone does not prove the upstream session ended. Check API usage if finalization cannot be confirmed.
+Both modes enforce the same tool selection and limits. The values in `.env` are defaults and server-side ceilings. You can lower them in **Setup** before each session.
 
-This is an educational sample provided as-is, not a supported production service. Use repository issues for reproducible sample bugs and the [OpenAI Help Center](https://help.openai.com/) for account or billing questions. Report security issues privately using [SECURITY.md](SECURITY.md).
+| Setting                | Default        | Meaning                                                     |
+| ---------------------- | -------------- | ----------------------------------------------------------- |
+| `OPENAI_BACKEND_MODEL` | `gpt-5.4-mini` | Responses model for delegated tasks                         |
+| `MAX_SESSION_SECONDS`  | `180`          | 1–7,200 seconds, counted from Live session creation         |
+| `MAX_TOOL_CALLS`       | `24`           | 0–512 calls. Zero disables all tools.                       |
+| `MAX_BUDGET_USD`       | `1`            | Estimated per-session cost, above the initialization charge |
+| `PORT`                 | `3000`         | HTTP port on `127.0.0.1`                                    |
 
-Licensed under the [MIT License](LICENSE). Third-party dependencies retain their [own licenses and notices](THIRD_PARTY_NOTICES.md).
+The server requests shutdown when the time or estimated budget is reached. It also stops if the backend requests another call beyond the tool limit. Failed and rejected attempts count. A tool can finish at the limit so the backend can still explain its result. The console allows one active session, six starts per minute, 128 delegations and three tool rounds per delegation. There is no automatic reconnect.
+
+### How the estimate works
+
+The console combines [Live duration charges](https://developers.openai.com/api/docs/guides/voice-latency-cost) with [backend token charges](https://developers.openai.com/api/docs/models/gpt-5.4-mini). The standard defaults for GPT-Live-1.2 are **$0.05/min** active, **$0.02/min extra** while sending video and **$0.02/min** standby. The 15-second WebRTC initialization charge is credited against duration, so a 2-minute active call with 1 minute of video costs about **$0.12** before backend usage.
+
+The server uses cumulative Live usage, a local clock between reports, browser sharing notifications and individual Responses usage totals. Final Live usage replaces the running duration. For GPT-5.4 mini the default USD rates per million tokens are **$0.75** input, **$0.075** cached input and **$4.50** output. For other backends set all three `BACKEND_*_USD_PER_1M` variables shown in [.env.example](.env.example). Live rates can also be overridden there.
+
+**Actual charges may exceed the estimate.** Usage can arrive late, work may be in flight and shutdown takes time. **Partial cost** means the console could not confirm all Live or backend usage. A backend request that ends without usage interrupts budget tracking and stops the session. External MCP fees, taxes and project-specific price adjustments are excluded. Check [API pricing](https://developers.openai.com/api/docs/pricing) and your project billing settings.
+
+## Development and privacy
+
+```sh
+npm test            # Offline tests with local stdio and HTTP servers
+npm run check       # Formatting, types, tests and production build
+npm run build
+npm start           # Serve the built frontend on loopback
+```
+
+The server uses the OpenAI Node SDK for HTTP and Responses, a WebSocket adapter for Live sideband events and the [MCP TypeScript SDK](https://ts.sdk.modelcontextprotocol.io/v2/get-started/first-client.html) for tool connections. HTTP(S) proxies and `NO_PROXY` are supported. Keep loopback traffic out of proxies.
+
+Keep this local sample on loopback. Its origin, cookie, ownership and CSRF checks are designed for a single operator. **Do not expose it through a tunnel or public reverse proxy.** The console keeps transcripts and activity in memory. It does not write audio, video or transcripts to disk. Copying a transcript is explicit. OpenAI and configured MCP providers may process and retain data under their own policies.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for verification steps and [SECURITY.md](SECURITY.md) for private reporting. Licensed under the [MIT License](LICENSE). Dependencies retain their [own licenses and notices](THIRD_PARTY_NOTICES.md).

@@ -18,6 +18,13 @@ export function publicError(error: unknown): Extract<ConsoleEvent, { type: 'erro
   const e = record(error);
   const status = typeof e.status === 'number' ? e.status : 0;
   const code = typeof e.code === 'string' ? e.code : '';
+  if (code === 'responses_validation_failed')
+    return {
+      type: 'error',
+      code,
+      message: 'Live rejected the backend settings.',
+      action: 'Check backend model access and the selected tool schemas before starting again.',
+    };
   if (status === 401)
     return {
       type: 'error',

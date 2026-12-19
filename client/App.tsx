@@ -1,33 +1,84 @@
 import { useEffect, useReducer, useRef, useState } from 'react';
-import type { ConsoleConfig, ConsoleEvent, Mode, Phase } from '../shared/types.ts';
+import {
+  AudioLines,
+  Camera,
+  Check,
+  CircleAlert,
+  Copy,
+  Headphones,
+  History,
+  Info,
+  KeyRound,
+  LoaderCircle,
+  MessageSquareText,
+  Mic,
+  MicOff,
+  Monitor,
+  PanelTop,
+  PhoneOff,
+  Settings2,
+  Square,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type {
+  ConsoleConfig,
+  ConsoleEvent,
+  Mode,
+  Phase,
+  SessionOptions,
+  VideoSource,
+} from '../shared/types.ts';
 import { BrowserSession } from './session.ts';
 import { emptyState, reduceEvent } from './state.ts';
 import type { ViewState } from './state.ts';
+import { videoSupported } from './video.ts';
+import type { VideoState } from './video.ts';
+import { Setup, optionError } from './Setup.tsx';
+import { ActivityLog, UsagePanel } from './Activity.tsx';
 
-const modeNames: Record<Mode, string> = { responses: 'Managed by Live', client: 'Managed by app' };
 const phaseLabels: Record<Phase, string> = {
-  idle: '',
-  connecting: 'Connecting…',
-  live: 'Listening…',
-  closing: 'Ending session…',
+  idle: 'Idle',
+  connecting: 'Connecting',
+  live: 'Live',
+  closing: 'Ending',
   closed: 'Ended',
-  incomplete: '',
-  error: '',
+  incomplete: 'Incomplete',
+  error: 'Offline',
 };
-function clock(seconds: number) {
-  return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-}
-function limitLabel(seconds: number) {
-  return seconds % 60 === 0 ? `${seconds / 60}-minute session limit` : `${seconds}-second session limit`;
-}
-const object = (v: unknown): Record<string, unknown> =>
-  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+const sources = [
+  { source: 'camera', label: 'Camera', Icon: Camera },
+  { source: 'screen', label: 'Screen', Icon: Monitor },
+  { source: 'window', label: 'Window', Icon: PanelTop },
+] as const;
 type Notice = { message: string; action?: string; code?: string };
+
+function VoiceMeter({ level, live }: { level: number; live: boolean }) {
+  return (
+    <div className={`orb ${live ? 'listening' : ''}`} aria-hidden="true">
+      <div>
+        {[10, 24, 40, 27, 56, 38, 21, 32, 13].map((height, i) => (
+          <i key={i} style={{ height: live ? Math.round(6 + height * (0.22 + level * 1.1)) : height }} />
+        ))}
+      </div>
+    </div>
+  );
+}
 
 export function App() {
   const [config, setConfig] = useState<ConsoleConfig>();
+  const [options, setOptions] = useState<SessionOptions>();
+  const [loadingTools, setLoadingTools] = useState(false);
   const [phase, setPhase] = useState<Phase>('idle');
   const [mode, setMode] = useState<Mode>('responses');
+  const [tab, setTab] = useState<'settings' | 'activity'>('settings');
+  const [video, setVideo] = useState<VideoState>(() => ({
+    source: null,
+    sharing: false,
+    pending: false,
+    available: videoSupported(),
+  }));
   const [view, dispatch] = useReducer(
     (state: ViewState, action: ConsoleEvent | { type: 'reset' }) =>
       action.type === 'reset' ? emptyState() : reduceEvent(state, action),
@@ -43,34 +94,28 @@ export function App() {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [inputDevice, setInputDevice] = useState('');
   const [outputDevice, setOutputDevice] = useState('');
-  const [startedAt, setStartedAt] = useState<number>();
-  const [now, setNow] = useState(Date.now());
+  const [camera, setCamera] = useState('');
   const [newText, setNewText] = useState(false);
   const [copied, setCopied] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
+  const preview = useRef<HTMLVideoElement>(null);
   const session = useRef<BrowserSession | undefined>(undefined);
   const transcript = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  const audioSettings = useRef<HTMLDialogElement>(null);
+  const deviceSettings = useRef<HTMLDialogElement>(null);
   const details = useRef<HTMLDialogElement>(null);
   const active = ['connecting', 'live', 'closing'].includes(phase);
-  const elapsed = startedAt ? Math.max(0, (now - startedAt) / 1000) : 0;
-  const running = view.activities.filter((a) => a.status === 'running').length;
+  const live = phase === 'live';
   const hasTranscript = view.transcript.length > 0;
-  const hasUsage = Boolean(
-    view.seconds || view.inputTokens || view.outputTokens || view.final || phase === 'incomplete',
-  );
+  const issue = options && config ? optionError(options, config) : '';
   const notice: Notice | undefined =
     phase === 'incomplete'
       ? {
-          message: 'We couldn’t confirm the session ended. Final usage is unavailable.',
-          action: 'Check API usage before starting another conversation.',
+          message: 'Session closure could not be confirmed.',
+          action: 'Check API usage before starting again.',
           code: error?.code,
         }
-      : config && !config.configured
-        ? { message: 'Set OPENAI_API_KEY in .env, then restart the server.' }
-        : error;
-
+      : error;
   const refreshDevices = () => {
     void navigator.mediaDevices
       ?.enumerateDevices()
@@ -83,28 +128,34 @@ export function App() {
       .then(async (response) => {
         if (!response.ok) throw new Error('Could not read the server configuration.');
         const value = (await response.json()) as ConsoleConfig;
-        if (current) setConfig(value);
+        if (current) {
+          setConfig(value);
+          setOptions(value.defaults);
+        }
       })
       .catch((e) => {
         if (current)
-          setError({ message: e.message, action: 'Start the local server, then reload this page.' });
+          setError({ message: e.message, action: 'Restart the local server and reload this page.' });
       });
     refreshDevices();
     navigator.mediaDevices?.addEventListener('devicechange', refreshDevices);
     const controller = new BrowserSession(audio.current!, {
       phase: (value) => {
         setPhase(value);
-        if (value === 'live') refreshDevices();
+        if (value === 'live') {
+          refreshDevices();
+          setTab('activity');
+        }
       },
       event: (value) => {
         dispatch(value);
-        if (value.type === 'ready') setStartedAt(value.startedAt);
         if (value.type === 'error')
           setError({ message: value.message, action: value.action, code: value.code });
       },
       error: (message, action, code) => setError({ message, action, code }),
       level: setLevel,
       playbackBlocked: setBlocked,
+      video: setVideo,
     });
     session.current = controller;
     return () => {
@@ -115,10 +166,9 @@ export function App() {
     };
   }, []);
   useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [active]);
+    if (preview.current) preview.current.srcObject = video.stream || null;
+    if (video.stream) refreshDevices();
+  }, [video.stream]);
   useEffect(() => {
     const pane = transcript.current;
     if (!pane || !hasTranscript) return;
@@ -131,14 +181,28 @@ export function App() {
     if (audio.current) audio.current.volume = volume / 100;
   }, [volume]);
   const start = () => {
-    if (!config || !session.current) return;
+    if (
+      !config?.configured ||
+      !session.current ||
+      !options ||
+      issue ||
+      video.pending ||
+      loadingTools ||
+      active
+    )
+      return;
     setError(undefined);
     dispatch({ type: 'reset' });
     setMuted(false);
-    setStartedAt(undefined);
     setNewText(false);
     following.current = true;
-    void session.current.start(config, mode, inputDevice, outputDevice);
+    void session.current.start(
+      config,
+      mode,
+      inputDevice,
+      outputDevice,
+      options.maxToolCalls ? options : { ...options, enabledTools: [] },
+    );
   };
   const copy = async () => {
     try {
@@ -151,332 +215,332 @@ export function App() {
       setError({ message: 'Could not copy the transcript.' });
     }
   };
-  const startButton = (
-    <button className="primary-button" disabled={!config?.configured} onClick={start}>
-      {hasTranscript ? 'Start new conversation' : 'Start conversation'}
-    </button>
+  const share = (source: VideoSource) => {
+    if (video.source === source) session.current?.video.stop();
+    else void session.current?.video.select(source, camera);
+  };
+  const devicePicker = (
+    label: string,
+    kind: MediaDeviceKind,
+    value: string,
+    change: (id: string) => void,
+    disabled: boolean,
+  ) => (
+    <label>
+      {label}
+      <select value={value} disabled={disabled} onChange={(e) => change(e.target.value)}>
+        <option value="">System {label.toLowerCase()}</option>
+        {devices
+          .filter((d) => d.kind === kind && d.deviceId && d.deviceId !== 'default')
+          .map((d, i) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || `${label} ${i + 1}`}
+            </option>
+          ))}
+      </select>
+    </label>
   );
-  const disclosure = (
-    <div className="preflight">
-      <span>{config ? limitLabel(config.maxSessionSeconds) : 'Loading configuration…'}</span>
-      <p>Audio is sent to OpenAI. API charges apply.</p>
-      <button className="text-button" onClick={() => details.current?.showModal()}>
-        Data & permissions
-      </button>
-    </div>
-  );
-
   return (
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span>OpenAI</span>
-          <h1>Live console</h1>
+          <span className="logo">
+            <AudioLines />
+          </span>
+          <h1>Live MCP Console</h1>
+          <code className="model">{config?.model ?? 'Loading…'}</code>
         </div>
-        <button className="text-button" onClick={() => details.current?.showModal()}>
-          Session details
-        </button>
-      </header>
-      <div className="toolbar">
-        <div className="delegation-control">
-          <label htmlFor="delegation-mode">Delegation</label>
-          <select
-            id="delegation-mode"
-            value={mode}
-            disabled={active}
-            onChange={(e) => setMode(e.target.value as Mode)}
-          >
-            <option value="responses">Managed by Live</option>
-            <option value="client">Managed by app</option>
-          </select>
-        </div>
-        <p className="mode-help">
-          {mode === 'responses'
-            ? 'Live supplies context to Responses.'
-            : 'Your server builds context and calls Responses.'}
-        </p>
-        <button
-          className="secondary-button audio-settings-button"
-          onClick={() => {
-            refreshDevices();
-            audioSettings.current?.showModal();
-          }}
-        >
-          Audio settings
-        </button>
-      </div>
-      <main className="workspace">
-        <section className="conversation pane" aria-labelledby="conversation-heading">
-          <div className="pane-heading">
-            <h2 id="conversation-heading">Conversation</h2>
-            {hasTranscript && (
-              <button className="text-button" onClick={() => void copy()}>
-                {copied ? 'Copied' : 'Copy transcript'}
-              </button>
-            )}
-          </div>
-          {notice && (
-            <div className="notice error-notice" role="alert">
-              <strong>{notice.message}</strong>
-              {notice.action && <p>{notice.action}</p>}
-              {notice.code && (
-                <details>
-                  <summary>Technical details</summary>
-                  <code>{notice.code}</code>
-                </details>
-              )}
-            </div>
-          )}
-          {blocked && (
-            <div className="notice playback-notice" role="alert">
-              <p>Audio playback is blocked.</p>
-              <button className="secondary-button" onClick={() => void session.current?.resumePlayback()}>
-                Enable audio
-              </button>
-            </div>
-          )}
-          <div
-            className="transcript"
-            ref={transcript}
-            tabIndex={0}
-            aria-label="Conversation transcript"
-            onScroll={(e) => {
-              const pane = e.currentTarget;
-              following.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48;
-              if (following.current) setNewText(false);
+        <div className="header-actions">
+          <button
+            className="secondary"
+            onClick={() => {
+              refreshDevices();
+              deviceSettings.current?.showModal();
             }}
           >
-            {!hasTranscript ? (
-              <div className="conversation-empty">
-                {active ? (
-                  <p className="empty-hint">
-                    {phase === 'connecting'
-                      ? 'Allow microphone access if prompted.'
-                      : phase === 'live'
-                        ? 'Your transcript will appear here.'
-                        : ''}
-                  </p>
-                ) : (
-                  <div className="start-prompt">
-                    <h3>Ask about the sample backpack catalog.</h3>
-                    <p className="example">Try: “Find a weekend backpack under $120.”</p>
-                    {startButton}
-                    {disclosure}
-                  </div>
+            <Headphones />
+            Devices
+          </button>
+          <button
+            className="icon"
+            aria-label="Session information"
+            title="Session information"
+            onClick={() => details.current?.showModal()}
+          >
+            <Info />
+          </button>
+        </div>
+      </header>
+      <main className="workspace">
+        <div className="main-column">
+          <section className="conversation panel" aria-labelledby="conversation-heading">
+            <header className="pane-head">
+              <MessageSquareText />
+              <h2 id="conversation-heading">Conversation</h2>
+              <span className={`status ${phase}`} role="status">
+                {phaseLabels[phase]}
+              </span>
+              {hasTranscript && (
+                <button className="link" onClick={() => void copy()}>
+                  {copied ? <Check /> : <Copy />}
+                  {copied ? 'Copied' : 'Copy transcript'}
+                </button>
+              )}
+            </header>
+            {config && !config.configured && (
+              <div className="notice no-key" role="status">
+                <KeyRound />
+                <span>
+                  Set <code>OPENAI_API_KEY</code> in <code>.env</code> and restart the server to connect.
+                </span>
+              </div>
+            )}
+            {notice && (
+              <div className="notice error" role="alert">
+                <CircleAlert />
+                <span>
+                  <strong>{notice.message}</strong> {notice.action}{' '}
+                  {notice.code && <code>{notice.code}</code>}
+                </span>
+                {phase !== 'incomplete' && (
+                  <button className="icon" onClick={() => setError(undefined)} aria-label="Dismiss error">
+                    <X />
+                  </button>
                 )}
               </div>
-            ) : (
-              <>
-                {view.clipped && <p className="clipped-note">Older transcript text was removed.</p>}
-                {view.transcript.map((t) => (
-                  <article className={`utterance ${t.role}`} key={t.id}>
-                    <strong>{t.role === 'user' ? 'You' : 'GPT Live'}</strong>
-                    <p>{t.text}</p>
-                  </article>
-                ))}
-              </>
             )}
-          </div>
-          {newText && (
-            <div className="jump-row">
-              <button
-                className="secondary-button"
-                onClick={() => {
-                  const pane = transcript.current;
-                  if (pane) pane.scrollTop = pane.scrollHeight;
-                  following.current = true;
-                  setNewText(false);
-                }}
-              >
-                Jump to latest
-              </button>
-            </div>
-          )}
-          {(active || hasTranscript || phase === 'closed') && (
-            <footer className="call-controls">
-              {phaseLabels[phase] && (
-                <div className="call-status" role="status">
-                  {phase === 'live' && (
-                    <span
-                      className="mic-level"
-                      aria-label={muted ? 'Microphone muted' : 'Microphone input level'}
-                    >
-                      <i style={{ height: `${muted ? 3 : 3 + level * 17}px` }} />
-                      <i style={{ height: `${muted ? 3 : 5 + level * 22}px` }} />
-                      <i style={{ height: `${muted ? 3 : 3 + level * 14}px` }} />
+            {blocked && active && (
+              <div className="notice">
+                Audio playback is blocked.
+                <button className="link" onClick={() => void session.current?.resumePlayback()}>
+                  Enable audio
+                </button>
+              </div>
+            )}
+            {view.reason && (
+              <div className="notice receipt" role="status">
+                <Info />
+                {view.reason}
+              </div>
+            )}
+            <div className={`stage ${video.stream ? 'with-video' : ''} ${hasTranscript ? 'with-text' : ''}`}>
+              {video.stream && (
+                <div className="preview">
+                  <video ref={preview} autoPlay muted playsInline aria-label="Video preview" />
+                  <div>
+                    <span>
+                      {video.sharing ? 'Sharing' : 'Preview'} · {video.source}
                     </span>
-                  )}
-                  <span>{phase === 'live' && muted ? 'Mic muted · Session active' : phaseLabels[phase]}</span>
-                  {active && startedAt && (
-                    <time>
-                      {clock(elapsed)} / {clock(config?.maxSessionSeconds || 180)}
-                    </time>
-                  )}
+                    <button onClick={() => session.current?.video.stop()}>
+                      <Square />
+                      {video.sharing ? 'Stop sharing' : 'Stop preview'}
+                    </button>
+                  </div>
                 </div>
               )}
-              {active && phase !== 'closing' ? (
-                <div className="call-actions">
-                  {phase === 'live' && (
-                    <>
-                      <button
-                        className="secondary-button"
-                        aria-pressed={muted}
-                        disabled={phase !== 'live'}
-                        onClick={() => {
-                          session.current?.setMuted(!muted);
-                          setMuted(!muted);
-                        }}
-                      >
-                        {muted ? 'Unmute mic' : 'Mute mic'}
-                      </button>
-                      <button
-                        className="secondary-button"
-                        aria-pressed={speakerMuted}
-                        disabled={phase !== 'live'}
-                        onClick={() => {
-                          session.current?.setSpeakerMuted(!speakerMuted);
-                          setSpeakerMuted(!speakerMuted);
-                        }}
-                      >
-                        {speakerMuted ? 'Unmute speaker' : 'Mute speaker'}
-                      </button>
-                    </>
-                  )}
-                  <button className="end-button" onClick={() => void session.current?.stop()}>
-                    End conversation
+              <div
+                className="transcript"
+                ref={transcript}
+                tabIndex={0}
+                aria-label="Conversation transcript"
+                onScroll={(e) => {
+                  const pane = e.currentTarget;
+                  following.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 48;
+                  if (following.current) setNewText(false);
+                }}
+              >
+                {!hasTranscript ? (
+                  !video.stream && (
+                    <div className="welcome">
+                      <VoiceMeter level={level} live={live} />
+                      <h3>
+                        {live
+                          ? muted
+                            ? 'Microphone muted'
+                            : 'Listening…'
+                          : phase === 'connecting'
+                            ? 'Connecting…'
+                            : phase === 'closing'
+                              ? 'Ending conversation…'
+                              : 'Talk to GPT-Live'}
+                      </h3>
+                      <p>
+                        {live
+                          ? 'Your transcript will appear here.'
+                          : phase === 'connecting'
+                            ? 'Allow microphone access when prompted.'
+                            : phase === 'closing'
+                              ? 'Waiting for final usage.'
+                              : 'Use your voice, or share a camera, screen or window.'}
+                      </p>
+                    </div>
+                  )
+                ) : (
+                  <>
+                    {view.clipped && <p className="hint">Older transcript text was removed.</p>}
+                    {view.transcript.map((t) => (
+                      <article className={`utterance ${t.role}`} key={t.id}>
+                        <strong>{t.role === 'user' ? 'You' : 'GPT-Live'}</strong>
+                        <p>{t.text}</p>
+                      </article>
+                    ))}
+                  </>
+                )}
+              </div>
+              {newText && (
+                <button
+                  className="secondary latest"
+                  onClick={() => {
+                    const pane = transcript.current;
+                    if (pane) pane.scrollTop = pane.scrollHeight;
+                    following.current = true;
+                    setNewText(false);
+                  }}
+                >
+                  Jump to latest
+                </button>
+              )}
+            </div>
+            {video.error && (
+              <p className="video-error warning" role="alert">
+                {video.error}
+              </p>
+            )}
+            <footer className="controls">
+              <div className="media-actions">
+                {sources.map(({ source, label, Icon }) => (
+                  <button
+                    className="secondary"
+                    key={source}
+                    aria-pressed={video.source === source}
+                    disabled={
+                      (active && !live) ||
+                      video.pending ||
+                      !video.available ||
+                      (source !== 'camera' && !navigator.mediaDevices?.getDisplayMedia)
+                    }
+                    onClick={() => share(source)}
+                    title={source === 'window' ? 'Choose a single application window' : label}
+                  >
+                    <Icon />
+                    <span>{label}</span>
                   </button>
-                </div>
-              ) : !active && hasTranscript ? (
-                <div className="restart">
-                  {startButton}
-                  {disclosure}
-                </div>
-              ) : null}
+                ))}
+              </div>
+              <div className="call-actions">
+                {live && (
+                  <>
+                    <button
+                      className="secondary"
+                      aria-pressed={muted}
+                      aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+                      onClick={() => {
+                        session.current?.setMuted(!muted);
+                        setMuted(!muted);
+                      }}
+                    >
+                      {muted ? <MicOff /> : <Mic />}
+                    </button>
+                    <button
+                      className="secondary"
+                      aria-pressed={speakerMuted}
+                      aria-label={speakerMuted ? 'Unmute speaker' : 'Mute speaker'}
+                      onClick={() => {
+                        session.current?.setSpeakerMuted(!speakerMuted);
+                        setSpeakerMuted(!speakerMuted);
+                      }}
+                    >
+                      {speakerMuted ? <VolumeX /> : <Volume2 />}
+                    </button>
+                  </>
+                )}
+                {active ? (
+                  <button
+                    className="end"
+                    disabled={phase === 'closing'}
+                    onClick={() => void session.current?.stop()}
+                  >
+                    {phase === 'closing' ? <LoaderCircle className="spin" /> : <PhoneOff />}
+                    {phase === 'connecting' ? 'Cancel' : phase === 'closing' ? 'Ending…' : 'End conversation'}
+                  </button>
+                ) : (
+                  <button
+                    className="primary"
+                    disabled={
+                      !config?.configured || !options || Boolean(issue) || video.pending || loadingTools
+                    }
+                    onClick={start}
+                  >
+                    <Mic />
+                    {hasTranscript ? 'New conversation' : 'Start conversation'}
+                  </button>
+                )}
+              </div>
             </footer>
-          )}
-        </section>
-        <aside className="activity pane" aria-labelledby="activity-heading">
-          <div className="pane-heading">
-            <h2 id="activity-heading">Activity</h2>
-            {running > 0 && <span className="working-count">{running} active</span>}
-          </div>
-          <div className="activity-scroll">
-            <p className="catalog-scope">Sample catalog · Read-only</p>
-            {!view.activities.length ? (
-              <p className="activity-empty">Tool calls will appear here.</p>
-            ) : (
-              view.activities.map((a) => (
-                <article className="activity-group" key={a.id}>
-                  <header>
-                    <strong>{modeNames[a.mode]}</strong>
-                    <span className={`activity-status ${a.status}`}>
-                      {a.status === 'running' ? 'Working' : a.status === 'completed' ? 'Done' : 'Failed'}
-                    </span>
-                  </header>
-                  {a.tools.map((t) => (
-                    <div className="tool-result" key={t.id}>
-                      <div className="tool-name">
-                        <code>{t.name}</code>
-                        {t.status === 'failed' && <span className="failed">Rejected</span>}
-                      </div>
-                      <p>{toolSummary(t.result)}</p>
-                      <details>
-                        <summary>Arguments & result</summary>
-                        <pre>{JSON.stringify({ arguments: t.arguments, result: t.result }, null, 2)}</pre>
-                      </details>
-                    </div>
-                  ))}
-                  {a.text && (
-                    <div className="backend-answer">
-                      <span>Backend answer</span>
-                      <p>{a.text}</p>
-                    </div>
-                  )}
-                  {a.status === 'failed' && !a.tools.length && (
-                    <p className="failed">The backend request failed.</p>
-                  )}
-                </article>
-              ))
+            <p className="disclosure">
+              {video.pending
+                ? 'Choose a video source in your browser.'
+                : video.stream && !active
+                  ? 'Local preview only. Starting will send this video and microphone audio to OpenAI.'
+                  : 'Audio and shared video go to OpenAI. API charges apply.'}
+            </p>
+          </section>
+          {config && options && <UsagePanel config={config} view={view} limits={view.limits ?? options} />}
+        </div>
+        <aside className="sidebar panel" aria-label="Session controls">
+          <nav aria-label="Session panels">
+            <button aria-pressed={tab === 'settings'} onClick={() => setTab('settings')}>
+              <Settings2 />
+              Setup
+            </button>
+            <button aria-pressed={tab === 'activity'} onClick={() => setTab('activity')}>
+              <History />
+              Activity
+              {Boolean(view.usage?.toolCalls) && <span className="count">{view.usage?.toolCalls}</span>}
+            </button>
+          </nav>
+          <div hidden={tab !== 'settings'} className="sidebar-scroll">
+            {config && options && (
+              <Setup
+                config={config}
+                options={options}
+                mode={mode}
+                onMode={setMode}
+                onChange={setOptions}
+                active={active}
+                loading={loadingTools}
+                onLoading={setLoadingTools}
+              />
             )}
           </div>
-          {hasUsage && (
-            <details className="usage">
-              <summary>
-                Usage
-                <span>
-                  {view.final ? 'Live duration final' : phase === 'incomplete' ? 'Incomplete' : 'So far'}
-                </span>
-              </summary>
-              <dl>
-                <div>
-                  <dt>Live duration</dt>
-                  <dd>{view.seconds === null ? 'Unavailable' : `${view.seconds.toFixed(1)}s`}</dd>
-                </div>
-                <div>
-                  <dt>Backend input</dt>
-                  <dd>{view.inputTokens.toLocaleString()} tokens</dd>
-                </div>
-                <div>
-                  <dt>Backend output</dt>
-                  <dd>{view.outputTokens.toLocaleString()} tokens</dd>
-                </div>
-              </dl>
-              <p>Live duration and backend tokens are billed separately.</p>
-            </details>
-          )}
+          <div hidden={tab !== 'activity'} className="sidebar-scroll">
+            <ActivityLog view={view} />
+          </div>
         </aside>
       </main>
       <audio ref={audio} autoPlay playsInline hidden />
-      <dialog ref={audioSettings} className="settings-dialog" aria-labelledby="audio-title">
-        <div className="dialog-heading">
-          <h2 id="audio-title">Audio settings</h2>
-          <button
-            className="close-button"
-            onClick={() => audioSettings.current?.close()}
-            aria-label="Close audio settings"
-          >
-            ×
+      <dialog className="devices" ref={deviceSettings} aria-labelledby="device-title">
+        <div className="dialog-head">
+          <h2 id="device-title">Devices</h2>
+          <button aria-label="Close devices" className="icon" onClick={() => deviceSettings.current?.close()}>
+            <X />
           </button>
         </div>
-        <label>
-          Microphone
-          <select value={inputDevice} disabled={active} onChange={(e) => setInputDevice(e.target.value)}>
-            <option value="">System microphone</option>
-            {devices
-              .filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default')
-              .map((d, i) => (
-                <option key={d.deviceId} value={d.deviceId}>
-                  {d.label || `Microphone ${i + 1}`}
-                </option>
-              ))}
-          </select>
-        </label>
-        <label>
-          Speaker
-          <select
-            value={outputDevice}
-            disabled={active || !audio.current || !('setSinkId' in audio.current)}
-            onChange={(e) => setOutputDevice(e.target.value)}
-          >
-            <option value="">System speaker</option>
-            {devices
-              .filter((d) => d.kind === 'audiooutput' && d.deviceId && d.deviceId !== 'default')
-              .map((d, i) => (
-                <option key={d.deviceId} value={d.deviceId}>
-                  {d.label || `Speaker ${i + 1}`}
-                </option>
-              ))}
-          </select>
-        </label>
-        {audio.current && !('setSinkId' in audio.current) && (
-          <p className="hint">This browser uses the system speaker.</p>
+        {devicePicker('Microphone', 'audioinput', inputDevice, setInputDevice, active)}
+        {devicePicker(
+          'Speaker',
+          'audiooutput',
+          outputDevice,
+          setOutputDevice,
+          active || !audio.current || !('setSinkId' in audio.current),
         )}
-        {devices.some((d) => d.kind === 'audioinput' && !d.label) && (
-          <p className="hint">Device names appear after microphone permission.</p>
-        )}
-        {active && <p className="hint">End the conversation to change devices.</p>}
-        <label className="volume-label">
-          Volume
+        {devicePicker('Camera', 'videoinput', camera, setCamera, video.pending || video.source === 'camera')}
+        <p>
+          Device names appear after permission. Stop camera sharing before switching cameras. Change audio
+          devices between sessions.
+        </p>
+        <label>
+          Volume · {volume}%
           <input
             type="range"
             min="0"
@@ -486,70 +550,45 @@ export function App() {
           />
         </label>
       </dialog>
-      <dialog ref={details} className="details-dialog" aria-labelledby="details-title">
-        <div className="dialog-heading">
-          <h2 id="details-title">Session details</h2>
-          <button
-            className="close-button"
-            onClick={() => details.current?.close()}
-            aria-label="Close session details"
-          >
-            ×
+      <dialog ref={details} aria-labelledby="details-title">
+        <div className="dialog-head">
+          <h2 id="details-title">Session information</h2>
+          <button aria-label="Close information" className="icon" onClick={() => details.current?.close()}>
+            <X />
           </button>
         </div>
-        <dl className="model-list">
+        <dl>
           <div>
             <dt>Voice model</dt>
-            <dd>{config?.model || 'Loading…'}</dd>
+            <dd>{config?.model}</dd>
           </div>
           <div>
-            <dt>Backend model</dt>
-            <dd>{config?.backendModel || 'Loading…'}</dd>
-          </div>
-          <div>
-            <dt>Session limit</dt>
-            <dd>{config ? clock(config.maxSessionSeconds) : '—'}</dd>
+            <dt>Backend</dt>
+            <dd>{config?.backendModel}</dd>
           </div>
         </dl>
-        <h3>How delegation works</h3>
+        <h3>Delegation</h3>
         <p>
-          <strong>Managed by Live:</strong> Live supplies context to Responses. This server executes tools and
-          continues the response.
+          <strong>Managed by Live</strong> lets Live supply context to Responses.{' '}
+          <strong>Managed by app</strong> sends a transcript from your local server to Responses. Both modes
+          use the enabled tools and prompts.
+        </p>
+        <h3>Data and permissions</h3>
+        <p>
+          Microphone audio and shared video go to OpenAI. Select a source to preview it before a session or
+          share it during a call. Screen sharing never captures system audio.
         </p>
         <p>
-          <strong>Managed by app:</strong> This server builds context from the transcript, runs a
-          Responses/tool loop, and returns the answer to Live.
+          The local console keeps transcripts and activity in memory. Enabled tools can send arguments to MCP
+          servers, change data and return results to OpenAI. Check tool permissions before enabling them.
         </p>
-        <h3>Data & permissions</h3>
+        <h3>Automatic stop</h3>
         <p>
-          Audio is sent to OpenAI. This app does not save audio or transcripts to disk. Your API key stays on
-          the local server; OpenAI’s API data policies still apply.
-        </p>
-        <p>
-          Tools only read the fictional catalog. They cannot make purchases, run commands, or access your
-          files.
-        </p>
-        <p>
-          Live duration and backend tokens are billed separately. Muting does not end a session. Finalization
-          can extend beyond the session limit. See{' '}
-          <a href="https://openai.com/api/pricing/" target="_blank" rel="noopener noreferrer">
-            API pricing
-          </a>
-          .
+          Muting does not stop billing. The server ends a call at its time or estimated budget limit, or if
+          another tool call would exceed the cap. Pending charges may arrive later. Select the usage panel for
+          the breakdown.
         </p>
       </dialog>
     </div>
   );
-}
-function toolSummary(result: unknown) {
-  const r = object(result);
-  if (r.error) return 'The tool request was rejected.';
-  const products = Array.isArray(r.products) ? r.products : r.product ? [r.product] : [];
-  if (!products.length) return 'No products matched.';
-  return products
-    .map((p) => {
-      const item = object(p);
-      return `${String(item.name)} · $${String(item.price)}`;
-    })
-    .join(' / ');
 }

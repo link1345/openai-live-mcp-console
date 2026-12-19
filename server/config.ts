@@ -1,9 +1,14 @@
-export interface Settings {
+import type { Limits, Pricing } from '../shared/types.ts';
+import { INITIAL_SECONDS } from '../shared/types.ts';
+import { loadMcpConfig } from './mcp-config.ts';
+
+export interface Settings extends Limits {
   apiKey: string;
   backendModel: string;
   port: number;
   origin: string;
-  maxSessionSeconds: number;
+  prices: Pricing;
+  mcp: ReturnType<typeof loadMcpConfig>;
   closeTimeoutMs: number;
 }
 export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): Settings {
@@ -20,12 +25,35 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): Settings 
     throw new Error('OPENAI_BACKEND_MODEL must be a model ID.');
   if (env.HOST && env.HOST !== '127.0.0.1')
     throw new Error('This local sample only supports HOST=127.0.0.1.');
+  const price = (key: string, fallback?: number) => {
+    const value = env[key]?.trim() ? Number(env[key]) : fallback;
+    if (value === undefined || !Number.isFinite(value) || value < 0 || value > 1000000)
+      throw new Error(`${key} must be a non-negative USD rate for ${backendModel}.`);
+    return value;
+  };
+  const mini = ['gpt-5.4-mini', 'gpt-5.4-mini-2026-03-17'].includes(backendModel);
+  // Live rates per minute. Backend rates per million text tokens.
+  const prices: Pricing = {
+    active: price('LIVE_ACTIVE_USD_PER_MINUTE', 0.05),
+    standby: price('LIVE_STANDBY_USD_PER_MINUTE', 0.02),
+    videoExtra: price('LIVE_VIDEO_EXTRA_USD_PER_MINUTE', 0.02),
+    input: price('BACKEND_INPUT_USD_PER_1M', mini ? 0.75 : undefined),
+    cachedInput: price('BACKEND_CACHED_INPUT_USD_PER_1M', mini ? 0.075 : undefined),
+    output: price('BACKEND_OUTPUT_USD_PER_1M', mini ? 4.5 : undefined),
+  };
+  const budgetUsd = price('MAX_BUDGET_USD', 1);
+  if (budgetUsd <= (INITIAL_SECONDS * prices.active) / 60)
+    throw new Error('MAX_BUDGET_USD must exceed the WebRTC initialization charge.');
   return {
     apiKey: env.OPENAI_API_KEY?.trim() || '',
     backendModel,
     port,
     origin: `http://127.0.0.1:${port}`,
-    maxSessionSeconds: integer('MAX_SESSION_SECONDS', 180, 30, 600),
+    maxSessionSeconds: integer('MAX_SESSION_SECONDS', 180, 1, 7200),
+    maxToolCalls: integer('MAX_TOOL_CALLS', 24, 0, 512),
+    budgetUsd,
+    prices,
+    mcp: loadMcpConfig(env.MCP_CONFIG_PATH, env),
     closeTimeoutMs: 20000,
   };
 }

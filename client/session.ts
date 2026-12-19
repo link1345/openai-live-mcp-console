@@ -1,4 +1,6 @@
-import type { ConsoleConfig, ConsoleEvent, Mode, Phase } from '../shared/types.ts';
+import type { ConsoleConfig, ConsoleEvent, Mode, Phase, SessionOptions } from '../shared/types.ts';
+import { VideoInput, videoSupported } from './video.ts';
+import type { VideoState } from './video.ts';
 
 interface Callbacks {
   phase(value: Phase): void;
@@ -6,6 +8,7 @@ interface Callbacks {
   error(message: string, action?: string, code?: string): void;
   level(value: number): void;
   playbackBlocked(value: boolean): void;
+  video(value: VideoState): void;
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -32,13 +35,13 @@ export function waitForIce(peer: RTCPeerConnection): Promise<void> {
     peer.addEventListener('icegatheringstatechange', changed);
   });
 }
-async function request(path: string, csrf: string, body: unknown) {
+export async function request(path: string, csrf: string, body: unknown) {
   const response = await fetch(path, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Console-Csrf': csrf },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(45000),
+    signal: AbortSignal.timeout(60000),
   });
   const result = await response.json();
   if (!response.ok)
@@ -54,6 +57,8 @@ export class BrowserSession {
   private audio: HTMLAudioElement;
   private generation = 0;
   private peer?: RTCPeerConnection;
+  readonly video: VideoInput;
+  private transceiver?: RTCRtpTransceiver;
   private channel?: RTCDataChannel;
   private socket?: WebSocket;
   private stream?: MediaStream;
@@ -72,12 +77,17 @@ export class BrowserSession {
   private bridgeReady = false;
   private terminal = deferred<Extract<ConsoleEvent, { type: 'closed' }>>();
   private terminalSeen = false;
+  private primaryClosed?: Extract<ConsoleEvent, { type: 'closed' }>;
   private muted = false;
   private unload = () => this.dispose();
 
   constructor(audio: HTMLAudioElement, callbacks: Callbacks) {
     this.audio = audio;
     this.callbacks = callbacks;
+    this.video = new VideoInput(callbacks.video, (source) => {
+      if (this.socket?.readyState === WebSocket.OPEN)
+        this.socket.send(JSON.stringify({ type: 'video', source }));
+    });
     window.addEventListener('pagehide', this.unload);
   }
   private setPhase(value: Phase) {
@@ -89,10 +99,18 @@ export class BrowserSession {
       clearTimeout(this.startupTimer);
       for (const track of this.stream?.getAudioTracks() || []) track.enabled = !this.muted;
       this.setPhase('live');
+      const transceiver = this.transceiver;
+      void this.video.connect(transceiver?.currentDirection === 'sendonly' ? transceiver.sender : undefined);
     }
   }
 
-  async start(config: ConsoleConfig, mode: Mode, inputDevice: string, outputDevice: string) {
+  async start(
+    config: ConsoleConfig,
+    mode: Mode,
+    inputDevice: string,
+    outputDevice: string,
+    options: SessionOptions,
+  ) {
     if (['connecting', 'live', 'closing'].includes(this.phase)) return;
     const generation = ++this.generation;
     const current = () => generation === this.generation;
@@ -103,6 +121,7 @@ export class BrowserSession {
     this.stopping = undefined;
     this.terminal = deferred();
     this.terminalSeen = false;
+    this.primaryClosed = undefined;
     this.liveStarted = false;
     this.bridgeReady = false;
     this.muted = false;
@@ -126,18 +145,14 @@ export class BrowserSession {
           if (value.type === 'session.closed') {
             const seconds = value.usage?.seconds;
             const finalized = typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0;
-            const final: Extract<ConsoleEvent, { type: 'closed' }> = {
+            this.primaryClosed = {
               type: 'closed',
               finalized,
               reason: typeof value.reason === 'string' ? value.reason : 'Session ended',
-              seconds: finalized ? seconds : null,
-              inputTokens: 0,
-              outputTokens: 0,
             };
             // The server owns backend usage. A primary terminal event is also
             // sufficient to prove Live finalization if the bridge is interrupted.
             this.terminalSeen = true;
-            this.terminal.resolve(final);
             if (this.phase !== 'closing') void this.stop();
           }
           if (value.type === 'error')
@@ -192,6 +207,7 @@ export class BrowserSession {
         peer.addTrack(track, stream);
       }
       this.monitor(stream, current);
+      if (videoSupported()) this.transceiver = peer.addTransceiver('video', { direction: 'sendonly' });
       if ('setSinkId' in this.audio) await this.audio.setSinkId(outputDevice);
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
@@ -202,6 +218,7 @@ export class BrowserSession {
         sdp: peer.localDescription?.sdp,
         mode,
         operationId,
+        options,
       });
       if (!current() || this.phase !== 'connecting') {
         void request('/api/sessions/close', config.csrf, { operationId }).catch(() => undefined);
@@ -311,6 +328,7 @@ export class BrowserSession {
     const generation = this.generation;
     this.setPhase('closing');
     this.setMuted(true);
+    this.video.stop();
     if (!this.requested || !this.config) {
       this.cleanup();
       this.setPhase('idle');
@@ -333,9 +351,10 @@ export class BrowserSession {
     ]);
     clearTimeout(timer);
     if (generation !== this.generation) return;
-    if (receipt?.type === 'closed') {
-      this.callbacks.event(receipt);
-      this.setPhase(receipt.finalized ? 'closed' : 'incomplete');
+    const closed = receipt?.type === 'closed' ? receipt : this.primaryClosed;
+    if (closed) {
+      this.callbacks.event(closed);
+      this.setPhase(closed.finalized ? 'closed' : 'incomplete');
     } else if (receipt?.type === 'cancelled') this.setPhase('idle');
     else {
       this.callbacks.error(
@@ -347,9 +366,6 @@ export class BrowserSession {
         type: 'closed',
         finalized: false,
         reason: 'Final event not received',
-        seconds: null,
-        inputTokens: 0,
-        outputTokens: 0,
       });
     }
     this.cleanup();
@@ -384,6 +400,8 @@ export class BrowserSession {
     clearTimeout(this.startupTimer);
     clearTimeout(this.disconnectTimer);
     cancelAnimationFrame(this.frame);
+    this.video.reset();
+    this.transceiver = undefined;
     this.channel?.close();
     this.channel = undefined;
     this.socket?.close();

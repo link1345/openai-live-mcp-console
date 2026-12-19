@@ -1,6 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { resolve, extname } from 'node:path';
+import { resolve, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { settingsFromEnv } from './config.ts';
@@ -30,7 +30,7 @@ if (!production) {
   const { createServer } = await import('vite');
   const vite = await createServer({
     root,
-    server: { middlewareMode: true, fs: { strict: true, allow: [root] }, ws: { server: app.server } },
+    server: { middlewareMode: true, ws: { server: app.server } },
     appType: 'spa',
   });
   closeVite = () => vite.close();
@@ -64,7 +64,7 @@ if (!production) {
       try {
         const path = decodeURIComponent(new URL(req.url || '/', settings.origin).pathname);
         const file = resolve(dist, `.${path === '/' ? '/index.html' : path}`);
-        if (!file.startsWith(`${dist}/`) || !mime[extname(file)] || !(await stat(file)).isFile())
+        if (!file.startsWith(dist + sep) || !mime[extname(file)] || !(await stat(file)).isFile())
           throw new Error();
         res.writeHead(200, { 'Content-Type': mime[extname(file)] });
         if (req.method === 'HEAD') res.end();
@@ -81,7 +81,7 @@ if (!production) {
 }
 app.server.listen(settings.port, '127.0.0.1', () => {
   console.log(
-    `\nOpenAI Live Console → ${settings.origin}\nLocal only · ${settings.maxSessionSeconds}s session limit · ${settings.backendModel} backend\n${settings.apiKey ? 'Server API key configured.' : 'Set OPENAI_API_KEY in .env and restart to connect.'}\n`,
+    `\nLive MCP Console → ${settings.origin}\nLocal only · ${settings.maxSessionSeconds}s · ${settings.maxToolCalls} tool calls · $${settings.budgetUsd} per session · ${settings.mcp.servers.size} MCP servers\n${settings.apiKey ? 'Server API key configured.' : 'Set OPENAI_API_KEY in .env and restart to connect.'}\n`,
   );
 });
 let stopping = false;
