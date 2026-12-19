@@ -5,6 +5,16 @@ import { defaults, parseOptions } from '../server/options.ts';
 import { UsageMeter } from '../server/usage.ts';
 
 const base = settingsFromEnv({ MCP_CONFIG_PATH: 'mcp.example.json' });
+test('unlimited requires operator opt-in and supports finite overrides', () => {
+  const settings = settingsFromEnv({ MCP_CONFIG_PATH: 'mcp.example.json', MAX_TOOL_CALLS: 'unlimited' });
+  const options = defaults(settings);
+  assert.equal(options.maxToolCalls, 'unlimited');
+  assert.equal(parseOptions(options, settings).maxToolCalls, 'unlimited');
+  assert.throws(() => parseOptions(options, base));
+  assert.equal(parseOptions({ ...options, maxToolCalls: 0 }, settings).maxToolCalls, 0);
+  assert.equal(parseOptions({ ...options, maxToolCalls: 53 }, settings).maxToolCalls, 53);
+  assert.throws(() => parseOptions({ ...options, maxToolCalls: 513 }, settings));
+});
 const closeTo = (actual: number, expected: number) =>
   assert.ok(Math.abs(actual - expected) < 1e-10, `${actual} ≠ ${expected}`);
 
@@ -49,19 +59,23 @@ test('Responses uses cached input at the discounted rate, accounts for multiple 
 
 test('limits use strict numeric validation and cannot exceed operator ceilings', () => {
   const choices = defaults(base);
+  assert.equal(choices.maxSessionSeconds, 180);
+  assert.equal(choices.budgetUsd, 1);
+  const raised = { ...choices, maxSessionSeconds: 3600, budgetUsd: 50 };
+  assert.deepEqual(parseOptions(raised, base), raised);
   assert.deepEqual(parseOptions(undefined, base), choices);
   assert.deepEqual(choices.enabledTools, []);
   assert.equal(parseOptions({ ...choices, maxToolCalls: 0 }, base).maxToolCalls, 0);
   for (const invalid of [
     { maxSessionSeconds: 0 },
-    { maxSessionSeconds: 181 },
+    { maxSessionSeconds: 3601 },
     { maxSessionSeconds: 1.25 },
     { maxToolCalls: '3' },
     { maxToolCalls: -1 },
     { maxToolCalls: 25 },
     { maxToolCalls: 0, enabledTools: ['search_catalog'] },
     { enabledTools: ['get_product', 'get_product'] },
-    { budgetUsd: 1.01 },
+    { budgetUsd: 50.01 },
     { budgetUsd: 0.0125 },
     { budgetUsd: Number.NaN },
     { instructions: '  ' },
@@ -70,6 +84,20 @@ test('limits use strict numeric validation and cannot exceed operator ceilings',
     { prices: { input: 0 } },
   ])
     assert.throws(() => parseOptions({ ...choices, ...invalid }, base), { code: 'invalid_options' });
+});
+
+test('lower operator ceilings also constrain the starting values', () => {
+  const low = settingsFromEnv({
+    MCP_CONFIG_PATH: 'mcp.example.json',
+    MAX_SESSION_SECONDS: '90',
+    MAX_BUDGET_USD: '0.5',
+  });
+  const initial = defaults(low);
+  assert.equal(initial.maxSessionSeconds, 90);
+  assert.equal(initial.budgetUsd, 0.5);
+  assert.deepEqual(parseOptions(initial, low), initial);
+  assert.throws(() => parseOptions({ ...initial, budgetUsd: 1 }, low));
+  assert.throws(() => parseOptions({ ...initial, maxSessionSeconds: 180 }, low));
 });
 
 test('custom backend prices are explicit and invalid limits fail before startup', () => {

@@ -1,5 +1,5 @@
 import type { Limits, Pricing } from '../shared/types.ts';
-import { INITIAL_SECONDS } from '../shared/types.ts';
+import { INITIAL_SECONDS, MAX_FINITE_CALLS } from '../shared/types.ts';
 import { loadMcpConfig } from './mcp-config.ts';
 
 export interface Settings extends Limits {
@@ -41,7 +41,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): Settings 
     cachedInput: price('BACKEND_CACHED_INPUT_USD_PER_1M', mini ? 0.075 : undefined),
     output: price('BACKEND_OUTPUT_USD_PER_1M', mini ? 4.5 : undefined),
   };
-  const budgetUsd = price('MAX_BUDGET_USD', 1);
+  const budgetUsd = price('MAX_BUDGET_USD', 50);
   if (budgetUsd <= (INITIAL_SECONDS * prices.active) / 60)
     throw new Error('MAX_BUDGET_USD must exceed the WebRTC initialization charge.');
   return {
@@ -49,8 +49,11 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): Settings 
     backendModel,
     port,
     origin: `http://127.0.0.1:${port}`,
-    maxSessionSeconds: integer('MAX_SESSION_SECONDS', 180, 1, 7200),
-    maxToolCalls: integer('MAX_TOOL_CALLS', 24, 0, 512),
+    maxSessionSeconds: integer('MAX_SESSION_SECONDS', 3600, 1, 7200),
+    maxToolCalls:
+      env.MAX_TOOL_CALLS?.trim() === 'unlimited'
+        ? 'unlimited'
+        : integer('MAX_TOOL_CALLS', 24, 0, MAX_FINITE_CALLS),
     budgetUsd,
     prices,
     mcp: loadMcpConfig(env.MCP_CONFIG_PATH, env),

@@ -15,6 +15,7 @@ const fields = z.record(
   value,
 );
 const common = {
+  enableToolsByDefault: z.boolean().optional(),
   disabled: z.boolean().optional(),
   enabled: z.boolean().optional(),
   allowedTools: z.array(z.string().min(1)).optional(),

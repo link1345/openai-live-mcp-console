@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { INITIAL_SECONDS, MAX_ENABLED_TOOLS, MAX_PROMPT_LENGTH } from '../shared/types.ts';
+import { INITIAL_SECONDS, MAX_ENABLED_TOOLS, MAX_FINITE_CALLS, MAX_PROMPT_LENGTH } from '../shared/types.ts';
 import type { SessionOptions } from '../shared/types.ts';
 import type { Settings } from './config.ts';
 import { SampleError } from './errors.ts';
@@ -8,10 +8,11 @@ import { catalogTools } from './tools.ts';
 
 export function defaults(settings: Settings): SessionOptions {
   const { maxSessionSeconds, maxToolCalls, budgetUsd } = settings;
+  const startupUsd = (INITIAL_SECONDS * settings.prices.active) / 60;
   return {
-    maxSessionSeconds,
+    maxSessionSeconds: Math.min(180, maxSessionSeconds),
     maxToolCalls,
-    budgetUsd,
+    budgetUsd: Math.min(budgetUsd, startupUsd < 1 ? 1 : startupUsd + 0.01),
     instructions: FRONTEND_INSTRUCTIONS,
     backendInstructions: BACKEND_INSTRUCTIONS,
     enabledTools: maxToolCalls && !settings.mcp.servers.size ? catalogTools.map((tool) => tool.id) : [],
@@ -26,7 +27,10 @@ export function parseOptions(value: unknown, settings: Settings): SessionOptions
       instructions: prompt,
       backendInstructions: prompt,
       maxSessionSeconds: z.int().min(1).max(settings.maxSessionSeconds),
-      maxToolCalls: z.int().min(0).max(settings.maxToolCalls),
+      maxToolCalls:
+        settings.maxToolCalls === 'unlimited'
+          ? z.union([z.literal('unlimited'), z.int().min(0).max(MAX_FINITE_CALLS)])
+          : z.int().min(0).max(settings.maxToolCalls),
       budgetUsd: z
         .number()
         .gt((INITIAL_SECONDS * settings.prices.active) / 60)

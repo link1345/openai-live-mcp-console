@@ -5,7 +5,7 @@ export type VideoSource = 'camera' | 'screen' | 'window';
 
 export interface Limits {
   maxSessionSeconds: number;
-  maxToolCalls: number;
+  maxToolCalls: number | 'unlimited';
   budgetUsd: number;
 }
 
@@ -24,6 +24,7 @@ export interface ToolInfo {
 
 export interface McpServerInfo {
   name: string;
+  enableToolsByDefault?: boolean;
   transport: 'stdio' | 'http';
   tools: ToolInfo[];
   error?: string;
@@ -54,6 +55,7 @@ export interface Usage {
 
 export const MAX_PROMPT_LENGTH = 8000;
 export const MAX_ENABLED_TOOLS = 128;
+export const MAX_FINITE_CALLS = 512;
 export const INITIAL_SECONDS = 15;
 
 export interface ConsoleConfig {
@@ -62,6 +64,7 @@ export interface ConsoleConfig {
   model: string;
   backendModel: string;
   defaults: SessionOptions;
+  ceilings: Limits;
   prices: Pricing;
   catalogTools: ToolInfo[];
   mcpServers: McpServerInfo[];

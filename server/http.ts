@@ -168,6 +168,11 @@ export function createHttpApp(
           model: MODEL,
           backendModel: settings.backendModel,
           defaults: defaults(settings),
+          ceilings: {
+            maxSessionSeconds: settings.maxSessionSeconds,
+            maxToolCalls: settings.maxToolCalls,
+            budgetUsd: settings.budgetUsd,
+          },
           prices: settings.prices,
           catalogTools,
           mcpServers: tools.summary(),

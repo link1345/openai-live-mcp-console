@@ -81,7 +81,7 @@ if (!production) {
 }
 app.server.listen(settings.port, '127.0.0.1', () => {
   console.log(
-    `\nLive MCP Console → ${settings.origin}\nLocal only · ${settings.maxSessionSeconds}s · ${settings.maxToolCalls} tool calls · $${settings.budgetUsd} per session · ${settings.mcp.servers.size} MCP servers\n${settings.apiKey ? 'Server API key configured.' : 'Set OPENAI_API_KEY in .env and restart to connect.'}\n`,
+    `\nLive MCP Console → ${settings.origin}\nLocal only · up to ${settings.maxSessionSeconds}s · ${settings.maxToolCalls} tool calls · up to $${settings.budgetUsd} per session · ${settings.mcp.servers.size} MCP servers\n${settings.apiKey ? 'Server API key configured.' : 'Set OPENAI_API_KEY in .env and restart to connect.'}\n`,
   );
 });
 let stopping = false;

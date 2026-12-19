@@ -92,6 +92,69 @@ async function fixture(t: TestContext, mode: Mode, patch: Partial<SessionOptions
 }
 
 for (const mode of ['responses', 'client'] as const) {
+  for (const limit of ['unlimited', 6] as const) {
+    test(`${mode} with limit ${limit} completes six sequential tools in a single delegation`, async (t) => {
+      const f = await fixture(t, mode, { maxToolCalls: limit });
+      const calls = Array.from({ length: 6 }, (_, i) => call('step-' + i));
+      if (mode === 'client') {
+        f.responses.push(...calls.map((fn) => ({ status: 'completed', usage, output: [fn] })), {
+          status: 'completed',
+          usage,
+          output: [],
+          output_text: 'Finished',
+        });
+      }
+      f.session.receive(delegation(mode));
+      if (mode === 'responses') {
+        for (const fn of calls) {
+          f.session.receive(envelope({ type: 'response.output_item.done', item: fn }));
+          f.session.receive(completion('response-' + fn.call_id));
+          await setImmediate();
+        }
+        f.session.receive(completion('final'));
+      }
+      await setImmediate();
+      const view = f.view();
+      assert.equal(view.usage?.toolCalls, 6);
+      assert.equal(view.usage?.inputTokens, 7 * usage.input_tokens);
+      assert.equal(view.activities.length, 1);
+      assert.equal(view.activities[0].status, 'completed');
+      assert.deepEqual(
+        view.activities[0].tools.map((tool) => tool.id),
+        calls.map((fn) => fn.call_id),
+      );
+      assert.equal(f.session.isClosing, false);
+      assert.equal(
+        f.sent.some((e) => e.type === 'session.close'),
+        false,
+      );
+      if (mode === 'responses') assert.equal(f.sent.filter((e) => e.type === 'response.create').length, 6);
+      else assert.equal(f.requests.length, 7);
+    });
+  }
+
+  test(`${mode} unlimited passes 512 calls and 128 delegations while still enforcing the budget`, async (t) => {
+    const f = await fixture(t, mode, { maxToolCalls: 'unlimited' });
+    for (let i = 0; i < 513; i++) {
+      const id = 'work' + i;
+      const fn = call('tool' + i);
+      if (mode === 'client')
+        f.responses.push(
+          { status: 'completed', usage, output: [fn] },
+          { status: 'completed', usage, output: [], output_text: 'done' },
+        );
+      f.session.receive(delegation(mode, id));
+      if (mode === 'responses') f.session.receive({ ...completion('r' + i, [fn]), delegation_id: id });
+      await setImmediate();
+      if (mode === 'responses') f.session.receive({ ...completion('end' + i), delegation_id: id });
+    }
+    assert.equal(f.events.filter((e) => e.type === 'tool' && e.status === 'completed').length, 513);
+    assert.equal(f.session.isClosing, false);
+    f.session.receive({ type: 'session.usage.updated', usage: { seconds: 1500 } });
+    assert.ok(f.session.isClosing);
+    assert.ok(f.events.some((e) => e.type === 'closing' && e.reason === 'Session budget reached'));
+  });
+
   test(`${mode} mode executes only the selected stdio tool with edited prompts and one timed history entry`, async (t) => {
     const f = await fixture(t, mode, {}, true);
     const { session, id, sent, created, responses, requests, events } = f;
@@ -388,6 +451,25 @@ test('cancellation during attachment hangs up exactly once before the sideband i
   assert.equal((await done).finalized, false);
   assert.equal(hangups, 1);
   await directory.dispose();
+});
+
+test('raised session limits remain active past 180s and $1 and stop at 60 minutes', async (t) => {
+  const f = await fixture(t, 'responses', { maxSessionSeconds: 3600, budgetUsd: 50 });
+  f.session.receive({ type: 'session.usage.updated', usage: { seconds: 3599 } });
+  assert.ok(f.view().usage!.estimatedUsd > 1);
+  assert.equal(f.session.isClosing, false);
+  f.session.receive({ type: 'session.usage.updated', usage: { seconds: 3600 } });
+  assert.equal(f.view().reason, 'Session time limit reached');
+});
+
+test('a $50 budget stops pending work when cumulative costs cross the selected limit', async (t) => {
+  const f = await fixture(t, 'responses', { maxSessionSeconds: 3600, budgetUsd: 50 });
+  f.session.receive(delegation('responses'));
+  f.session.receive(
+    completion('expensive', [call('blocked')], { input_tokens: 0, output_tokens: 12_000_000 }),
+  );
+  assert.equal(f.view().reason, 'Session budget reached');
+  assert.equal(f.view().usage?.toolCalls, 0);
 });
 
 test('zero calls removes all tools and unsolicited requests never execute', async (t) => {

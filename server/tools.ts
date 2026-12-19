@@ -159,6 +159,7 @@ export class ToolDirectory {
     return Array.from(this.servers, ([name, config]) => ({
       name,
       transport: 'command' in config ? 'stdio' : 'http',
+      enableToolsByDefault: config.enableToolsByDefault,
       tools: [],
     }));
   }

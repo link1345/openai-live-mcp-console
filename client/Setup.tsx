@@ -9,21 +9,27 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { INITIAL_SECONDS, MAX_ENABLED_TOOLS, MAX_PROMPT_LENGTH } from '../shared/types.ts';
+import { INITIAL_SECONDS, MAX_ENABLED_TOOLS, MAX_FINITE_CALLS, MAX_PROMPT_LENGTH } from '../shared/types.ts';
 import type { ConsoleConfig, McpServerInfo, Mode, SessionOptions, ToolInfo } from '../shared/types.ts';
 import { request } from './session.ts';
+import { selectionAfterDiscovery } from './state.ts';
 
 export function optionError(options: SessionOptions, config: ConsoleConfig) {
   const { maxSessionSeconds, maxToolCalls, budgetUsd, enabledTools } = options;
-  const max = config.defaults;
+  const max = config.ceilings;
   if (
     !Number.isInteger(maxSessionSeconds) ||
     maxSessionSeconds < 1 ||
     maxSessionSeconds > max.maxSessionSeconds
   )
     return `Time must be 1–${max.maxSessionSeconds} whole seconds.`;
-  if (!Number.isInteger(maxToolCalls) || maxToolCalls < 0 || maxToolCalls > max.maxToolCalls)
-    return `Tool calls must be a whole number from 0 to ${max.maxToolCalls}.`;
+  const ceiling = max.maxToolCalls === 'unlimited' ? MAX_FINITE_CALLS : max.maxToolCalls;
+  if (
+    maxToolCalls === 'unlimited'
+      ? max.maxToolCalls !== 'unlimited'
+      : !Number.isInteger(maxToolCalls) || maxToolCalls < 0 || maxToolCalls > ceiling
+  )
+    return `Tool calls must be a whole number from 0 to ${ceiling}.`;
   const minimum = (INITIAL_SECONDS * config.prices.active) / 60;
   if (!Number.isFinite(budgetUsd) || budgetUsd <= minimum || budgetUsd > max.budgetUsd)
     return `Choose a budget above the $${minimum} startup charge and up to $${max.budgetUsd}.`;
@@ -47,14 +53,17 @@ interface SetupProps {
 export function Setup({ config, options, mode, onMode, onChange, active, loading, onLoading }: SetupProps) {
   const [servers, setServers] = useState<McpServerInfo[]>(config.mcpServers);
   const [discovered, setDiscovered] = useState(false);
+  const initialized = useRef(new Set<string>());
   const [failure, setFailure] = useState('');
   const [query, setQuery] = useState('');
   const prompts = useRef<HTMLDialogElement>(null);
   const example = useRef<HTMLDialogElement>(null);
-  const { defaults } = config;
+  const { defaults, ceilings } = config;
   const enabled = options.enabledTools;
   const disabled = active || loading;
   const noCalls = !options.maxToolCalls;
+  const unlimited = options.maxToolCalls === 'unlimited';
+  const previousLimit = useRef(24);
   const issue = optionError(options, config);
   const patch = (change: Partial<SessionOptions>) => onChange({ ...options, ...change });
   const discover = async () => {
@@ -62,11 +71,12 @@ export function Setup({ config, options, mode, onMode, onChange, active, loading
     setFailure('');
     try {
       const result: McpServerInfo[] = await request('/api/mcp/discover', config.csrf, {});
-      const known = new Set([...config.catalogTools, ...result.flatMap((s) => s.tools)].map((t) => t.id));
+      const selection = selectionAfterDiscovery(enabled, result, initialized.current);
+      for (const server of result) if (!server.error) initialized.current.add(server.name);
       setServers(result);
       setDiscovered(true);
       setQuery('');
-      patch({ enabledTools: enabled.filter((id) => known.has(id)) });
+      patch({ enabledTools: selection });
     } catch (error) {
       setFailure(error instanceof Error ? error.message : 'Could not load tools.');
     } finally {
@@ -112,10 +122,11 @@ export function Setup({ config, options, mode, onMode, onChange, active, loading
       <input
         type="number"
         min={min}
-        max={defaults[key]}
+        max={ceilings[key] === 'unlimited' ? MAX_FINITE_CALLS : ceilings[key]}
         step={key === 'budgetUsd' ? 'any' : 1}
         value={Number.isFinite(options[key]) ? options[key] : ''}
-        disabled={disabled}
+        disabled={disabled || (key === 'maxToolCalls' && unlimited)}
+        placeholder={key === 'maxToolCalls' && unlimited ? '∞' : undefined}
         onChange={(e) => patch({ [key]: e.currentTarget.valueAsNumber })}
       />
     </label>
@@ -148,18 +159,55 @@ export function Setup({ config, options, mode, onMode, onChange, active, loading
         <div className="section-title">
           <SlidersHorizontal />
           <h3>Session limits</h3>
+          <button
+            className="link"
+            disabled={disabled}
+            onClick={() =>
+              patch({
+                maxSessionSeconds: defaults.maxSessionSeconds,
+                budgetUsd: defaults.budgetUsd,
+                maxToolCalls: defaults.maxToolCalls,
+              })
+            }
+          >
+            Reset limits
+          </button>
         </div>
         <div className="limit-fields">
           {numberField('maxSessionSeconds', 'Time (sec)', 1)}
           {numberField('maxToolCalls', 'Tool calls', 0)}
           {numberField('budgetUsd', 'Budget ($)', 0)}
         </div>
+        <p className="hint">
+          Up to {ceilings.maxSessionSeconds} sec
+          {ceilings.maxSessionSeconds % 60 === 0 ? ` (${ceilings.maxSessionSeconds / 60} min)` : ''} and $
+          {ceilings.budgetUsd} per session.
+        </p>
+        {ceilings.maxToolCalls === 'unlimited' && (
+          <label className="hint">
+            <input
+              type="checkbox"
+              checked={unlimited}
+              disabled={disabled}
+              onChange={(e) => {
+                if (typeof options.maxToolCalls === 'number' && Number.isInteger(options.maxToolCalls))
+                  previousLimit.current = options.maxToolCalls;
+                patch({ maxToolCalls: e.currentTarget.checked ? 'unlimited' : previousLimit.current });
+              }}
+            />{' '}
+            Unlimited tool calls
+          </label>
+        )}
         {issue && (
           <p className="warning" role="alert">
             {issue}
           </p>
         )}
-        {!issue && <p className="hint">Stops at the time or estimated budget limit.</p>}
+        {!issue && (
+          <p className="hint">
+            Tool calls count executions across all tools. You can enable up to {MAX_ENABLED_TOOLS} tools.
+          </p>
+        )}
       </section>
       <section className="setup-block tools">
         <div className="section-title">

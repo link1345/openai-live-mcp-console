@@ -9,6 +9,30 @@ import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { loadMcpConfig } from '../server/mcp-config.ts';
 import { ToolDirectory } from '../server/tools.ts';
+import { selectionAfterDiscovery } from '../client/state.ts';
+
+test('only opted-in servers select tools on first load and refresh respects manual switches', () => {
+  const make = (name: string, n: number, enableToolsByDefault?: boolean) => ({
+    name,
+    transport: 'stdio' as const,
+    enableToolsByDefault,
+    tools: Array.from({ length: n }, (_, i) => ({
+      name: String(i),
+      id: 'mcp_' + name + i,
+      description: '',
+      readOnly: true,
+    })),
+  });
+  const servers = [make('gui', 53, true), make('other', 5)];
+  const first = selectionAfterDiscovery([], servers, new Set());
+  assert.deepEqual(
+    first,
+    servers[0].tools.map((t) => t.id),
+  );
+  const edited = ['get_product', ...first.slice(1)];
+  assert.deepEqual(selectionAfterDiscovery(edited, servers, new Set(['gui'])), edited);
+  assert.equal(selectionAfterDiscovery([], [make('large', 200, true)], new Set()).length, 128);
+});
 
 test('mcpServers detects transports, expands secrets server-side and rejects malformed commands', (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'live-console-'));
@@ -22,7 +46,12 @@ test('mcpServers detects transports, expands secrets server-side and rejects mal
     return loadMcpConfig(path, { LOCAL_TOKEN: 'test-token' });
   };
   const { servers } = read({
-    local: { command: 'node', args: ['example.ts'], env: { TOKEN: '${env:LOCAL_TOKEN}' } },
+    local: {
+      command: 'node',
+      args: ['example.ts'],
+      enableToolsByDefault: true,
+      env: { TOKEN: '${env:LOCAL_TOKEN}' },
+    },
     example: {
       type: 'streamable-http',
       url: 'http://127.0.0.1:3001/mcp',
@@ -39,6 +68,7 @@ test('mcpServers detects transports, expands secrets server-side and rejects mal
   assert.ok('url' in remote);
   assert.equal(remote.headers?.Authorization, 'Bearer test-token');
   const exposed = JSON.stringify(new ToolDirectory(servers).summary());
+  assert.equal(JSON.parse(exposed)[0].enableToolsByDefault, true);
   assert.doesNotMatch(exposed, /test-token|example.ts|127.0.0.1|headers|command/);
   for (const invalid of [
     { url: 'file:///bad' },

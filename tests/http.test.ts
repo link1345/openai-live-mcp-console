@@ -85,6 +85,10 @@ test('HTTP and WS keep discovery, selections and video updates scoped to the con
   assert.match(response.policy!, /camera=\(self\), display-capture=\(self\)/);
   assert.doesNotMatch(response.body, /never-expose|example-mcp|process|Authorization|MCP_TOKEN/);
   const config: ConsoleConfig = JSON.parse(response.body);
+  assert.equal(config.defaults.maxSessionSeconds, 180);
+  assert.equal(config.defaults.budgetUsd, 1);
+  assert.equal(config.ceilings.maxSessionSeconds, 3600);
+  assert.equal(config.ceilings.budgetUsd, 50);
   assert.equal(config.mcpServers[0].tools.length, 0);
   assert.equal((await api('/api/mcp/discover', {})).status, 401);
   headers.cookie = response.cookie!;
@@ -100,9 +104,14 @@ test('HTTP and WS keep discovery, selections and video updates scoped to the con
     mode: 'responses',
     operationId: randomUUID(),
     sdp: 'v=0' + ' '.repeat(64),
-    options: config.defaults,
+    options: { ...config.defaults, maxSessionSeconds: 3600, budgetUsd: 50 },
   };
-  for (const patch of [{ budgetUsd: 2 }, { command: 'node' }, { enabledTools: ['not_known'] }]) {
+  for (const patch of [
+    { budgetUsd: 50.01 },
+    { maxSessionSeconds: 3601 },
+    { command: 'node' },
+    { enabledTools: ['not_known'] },
+  ]) {
     const result = await api('/api/sessions', { ...payload, options: { ...payload.options, ...patch } });
     assert.ok([400, 409].includes(result.status));
   }

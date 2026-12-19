@@ -69,7 +69,9 @@ Edit the server-side `mcp.json` or set `MCP_CONFIG_PATH` to a different local fi
 - **Load tools** starts local processes and contacts remote servers. Discovery connections are closed after listing. At session startup the server reconnects to selected servers and checks the selected definitions before creating a billable Live session. A changed tool must be refreshed and selected again.
 - The console accepts up to 32 enabled servers, 128 selected tools, 256 KiB of selected definitions and 16 KiB of arguments per call. It forwards bounded text and structured results. Embedded binary media, resource bodies and private MCP metadata are omitted.
 
-External tools start unchecked. Enabled tools can run automatically and may read or change local or remote data. Read-only hints come from the tool provider. Verify the actual permissions, and prefer narrowly scoped credentials. Cancelling a request cannot undo an action that an external server has already performed.
+External tools start unchecked unless you set `"enableToolsByDefault": true` on a trusted server in `mcp.json`. The first successful **Load tools** in each tab selects its permitted tools up to the shared 128-tool limit. **Refresh** preserves manual deselections. Reloading the page resets the selection. `MAX_TOOL_CALLS` counts executions across all tools, including repeated calls to one tool. It does not limit how many tools you can select.
+
+Enabled tools can run automatically and may read or change local or remote data. Read-only hints come from the tool provider. Verify the actual permissions, and prefer narrowly scoped credentials. Cancelling a request cannot undo an action that an external server has already performed.
 
 ## Delegation and limits
 
@@ -80,17 +82,19 @@ External tools start unchecked. Enabled tools can run automatically and may read
 
 Use **Managed by Live** for tasks that require the backend to [see shared video frames](https://developers.openai.com/api/docs/guides/live-delegation). With **Managed by app**, GPT-Live still receives video, while the local server sends only transcript text and tool results to the backend.
 
-Both modes enforce the same tool selection and limits. The values in `.env` are defaults and server-side ceilings. You can lower them in **Setup** before each session.
+Both modes start with **180 seconds and $1**. In **Setup → Session limits**, enter up to **3600 seconds (60 minutes)** and **$50** before starting. **Reset limits** restores the initial values. Changes stay in the tab until reload. The server enforces the ceilings below. Lower ceilings also reduce the initial values. If you copied an older `.env`, update its `MAX_SESSION_SECONDS` and `MAX_BUDGET_USD` settings and restart the server to use the higher ceilings.
 
 | Setting                | Default        | Meaning                                                     |
 | ---------------------- | -------------- | ----------------------------------------------------------- |
 | `OPENAI_BACKEND_MODEL` | `gpt-5.4-mini` | Responses model for delegated tasks                         |
-| `MAX_SESSION_SECONDS`  | `180`          | 1–7,200 seconds, counted from Live session creation         |
-| `MAX_TOOL_CALLS`       | `24`           | 0–512 calls. Zero disables all tools.                       |
-| `MAX_BUDGET_USD`       | `1`            | Estimated per-session cost, above the initialization charge |
+| `MAX_SESSION_SECONDS`  | `3600`         | 1–7,200 seconds, counted from Live session creation         |
+| `MAX_TOOL_CALLS`       | `24`           | 0–512 calls or `unlimited`. Zero disables all tools.        |
+| `MAX_BUDGET_USD`       | `50`           | Estimated per-session cost, above the initialization charge |
 | `PORT`                 | `3000`         | HTTP port on `127.0.0.1`                                    |
 
-The server requests shutdown when the time or estimated budget is reached. It also stops if the backend requests another call beyond the tool limit. Failed and rejected attempts count. A tool can finish at the limit so the backend can still explain its result. The console allows one active session, six starts per minute, 128 delegations and three tool rounds per delegation. There is no automatic reconnect.
+The server requests shutdown when the time or estimated budget is reached. It also stops if the backend requests another call beyond a finite tool limit. Failed and rejected attempts count. A tool can finish at the limit so the backend can still explain its result.
+
+Set `MAX_TOOL_CALLS=unlimited` in `.env` to allow unlimited executions per session. Clear **Unlimited tool calls** in **Setup** to apply a numeric limit for a conversation. Both modes allow one request to continue through multiple rounds of tool use until the backend answers or a session limit applies. Each continuation can incur additional token charges. Time and budget limits remain in force. The console accepts up to 128 delegations per session with a finite call limit, or 128 concurrent delegations in unlimited mode. It allows one active session and six starts per minute. There is no automatic reconnect.
 
 ### How the estimate works
 

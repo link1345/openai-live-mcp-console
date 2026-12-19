@@ -17,7 +17,6 @@ import {
 import type { FunctionOutput, WireEvent } from './protocol.ts';
 
 const MAX_DELEGATIONS = 128;
-const MAX_TOOL_ROUNDS = 3;
 interface ToolRequest {
   call_id: string;
   name: string;
@@ -56,7 +55,6 @@ export class LiveSession {
   private awaitingUsage = new Set<string>();
   private pending = new Map<string, ToolRequest[]>();
   private running = new Map<string, ToolEvent>();
-  private rounds = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
   private abort = new AbortController();
   private starting = true;
@@ -277,7 +275,8 @@ export class LiveSession {
       const d = record(value.delegation),
         delegationId = text(d.id);
       if (!delegationId || d.target !== this.mode || this.delegations.has(delegationId)) return;
-      if (this.closing || this.delegations.size >= MAX_DELEGATIONS) {
+      const unlimited = this.options.maxToolCalls === 'unlimited';
+      if (this.closing || (unlimited ? this.active.size : this.delegations.size) >= MAX_DELEGATIONS) {
         void this.stop('Delegation limit reached');
         return;
       }
@@ -316,7 +315,7 @@ export class LiveSession {
         void this.stop('Duplicate or missing tool call ID');
         return;
       }
-      if (this.calls.size >= this.options.maxToolCalls) {
+      if (this.options.maxToolCalls !== 'unlimited' && this.calls.size >= this.options.maxToolCalls) {
         void this.stop('Tool call limit reached');
         return;
       }
@@ -419,12 +418,6 @@ export class LiveSession {
       this.completed(delegationId);
       return;
     }
-    const round = (this.rounds.get(delegationId) || 0) + 1;
-    this.rounds.set(delegationId, round);
-    if (round > MAX_TOOL_ROUNDS) {
-      void this.stop('Tool round limit reached');
-      return;
-    }
     this.queue = this.queue
       .then(async () => {
         if (!this.active.has(delegationId) || this.closing) return;
@@ -448,8 +441,8 @@ export class LiveSession {
           content: `The voice conversation so far follows. Address the user's latest unresolved request.\n\n${context}`,
         },
       ];
-      for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-        if (!this.publishUsage()) return;
+      // Each request is metered, and runTools enforces the session's call limit.
+      while (this.publishUsage()) {
         const tools = this.tools.definitions;
         this.awaitingUsage.add(delegationId);
         const response = await this.gateway.client.responses.create(
@@ -480,7 +473,6 @@ export class LiveSession {
           this.completed(delegationId);
           return;
         }
-        if (round === MAX_TOOL_ROUNDS) throw new Error('Tool-round limit reached.');
         for (const item of response.output) {
           if (item.type === 'function_call' || item.type === 'reasoning' || item.type === 'message')
             input.push(item);

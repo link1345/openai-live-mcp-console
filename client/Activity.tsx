@@ -120,9 +120,17 @@ export function UsagePanel({
             Tool calls
           </span>
           <span className="metric-value">
-            {calls} <small>/ {Number.isFinite(limits.maxToolCalls) ? limits.maxToolCalls : '—'}</small>
+            {calls}{' '}
+            <small>
+              /{' '}
+              {limits.maxToolCalls === 'unlimited'
+                ? '∞'
+                : Number.isFinite(limits.maxToolCalls)
+                  ? limits.maxToolCalls
+                  : '—'}
+            </small>
           </span>
-          {progress(calls, limits.maxToolCalls)}
+          {progress(calls, limits.maxToolCalls === 'unlimited' ? 0 : limits.maxToolCalls)}
         </span>
         <span>
           <span className="metric-title">

@@ -1,4 +1,22 @@
-import type { ConsoleEvent, Limits, TranscriptGroup, Usage } from '../shared/types.ts';
+import { MAX_ENABLED_TOOLS } from '../shared/types.ts';
+import type { ConsoleEvent, Limits, McpServerInfo, TranscriptGroup, Usage } from '../shared/types.ts';
+
+export function selectionAfterDiscovery(
+  enabled: string[],
+  servers: McpServerInfo[],
+  initialized: ReadonlySet<string>,
+) {
+  const available = new Set(servers.flatMap((server) => server.tools.map((tool) => tool.id)));
+  const selection = enabled.filter((id) => !id.startsWith('mcp_') || available.has(id));
+  for (const server of servers) {
+    if (!server.enableToolsByDefault || server.error || initialized.has(server.name)) continue;
+    for (const tool of server.tools) {
+      if (selection.length >= MAX_ENABLED_TOOLS) return selection;
+      if (!selection.includes(tool.id)) selection.push(tool.id);
+    }
+  }
+  return selection;
+}
 
 export interface Activity {
   id: string;
