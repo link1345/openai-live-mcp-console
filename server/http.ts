@@ -6,6 +6,9 @@ import type { Gateway } from './openai.ts';
 import { MODEL, record } from './protocol.ts';
 import { SampleError, publicError } from './errors.ts';
 import { LiveSession } from './session.ts';
+import { catalogTools, ToolDirectory } from './tools.ts';
+import { defaults, parseOptions } from './options.ts';
+import type { ConsoleConfig } from '../shared/types.ts';
 
 interface Owner {
   csrf: string;
@@ -79,6 +82,15 @@ export function createHttpApp(
 ) {
   const owners = new Map<string, Owner>();
   const sessions = new Map<string, LiveSession>();
+  const tools = new ToolDirectory(settings.mcp.servers);
+  const cookieSeconds = Math.max(1800, settings.maxSessionSeconds + 120);
+  const refreshOwner = (res: http.ServerResponse, id: string, owner: Owner) => {
+    owner.expires = Date.now() + cookieSeconds * 1000;
+    res.setHeader(
+      'Set-Cookie',
+      `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${cookieSeconds}`,
+    );
+  };
   let active: LiveSession | undefined;
   let starts: number[] = [];
   let shuttingDown = false;
@@ -111,7 +123,6 @@ export function createHttpApp(
         'This console session expired.',
         'Reload the page to start a new local console session.',
       );
-    owner.expires = Date.now() + 30 * 60000;
     return { id, owner };
   };
   const server = http.createServer(async (req, res) => {
@@ -121,7 +132,7 @@ export function createHttpApp(
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader(
       'Permissions-Policy',
-      'microphone=(self), camera=(), geolocation=(), payment=(), speaker-selection=(self)',
+      'microphone=(self), camera=(self), display-capture=(self), geolocation=(), payment=(), speaker-selection=(self)',
     );
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -145,19 +156,27 @@ export function createHttpApp(
           id = randomBytes(32).toString('hex');
           owner = {
             csrf: randomBytes(32).toString('hex'),
-            expires: Date.now() + 30 * 60000,
+            expires: 0,
             operations: new Set(),
           };
           owners.set(id, owner);
         }
-        res.setHeader('Set-Cookie', `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=1800`);
+        refreshOwner(res, id, owner);
         json(res, 200, {
           csrf: owner.csrf,
           configured: Boolean(settings.apiKey),
           model: MODEL,
           backendModel: settings.backendModel,
-          maxSessionSeconds: settings.maxSessionSeconds,
-        });
+          defaults: defaults(settings),
+          ceilings: {
+            maxSessionSeconds: settings.maxSessionSeconds,
+            maxToolCalls: settings.maxToolCalls,
+            budgetUsd: settings.budgetUsd,
+          },
+          prices: settings.prices,
+          catalogTools,
+          mcpServers: tools.summary(),
+        } satisfies ConsoleConfig);
         return;
       }
       if (req.method !== 'POST') throw new SampleError(405, 'method_not_allowed', 'Method not allowed.');
@@ -172,6 +191,15 @@ export function createHttpApp(
           'Reload the page and try again.',
         );
       const payload = await body(req);
+      refreshOwner(res, id, owner);
+      if (url.pathname === '/api/mcp/discover') {
+        if (Object.keys(payload).length)
+          throw new SampleError(400, 'invalid_discovery', 'Discovery accepts no parameters.');
+        if (shuttingDown || (active && !active.isTerminal))
+          throw new SampleError(409, 'session_busy', 'Refresh tools before starting a session.');
+        json(res, 200, await tools.discover());
+        return;
+      }
       if (url.pathname === '/api/sessions/close') {
         if (
           Object.keys(payload).join(',') !== 'operationId' ||
@@ -190,15 +218,16 @@ export function createHttpApp(
           return;
         }
         const session = owner.current.session;
-        session.cancelStart();
         const result = await session.stop('Stop requested');
         json(res, 200, session.rejectedBeforeCreation ? { type: 'cancelled' } : result);
         return;
       }
       if (url.pathname !== '/api/sessions') throw new SampleError(404, 'not_found', 'Endpoint not found.');
       if (
-        Object.keys(payload).sort().join(',') !== 'mode,operationId,sdp' ||
-        !['responses', 'client'].includes(String(payload.mode)) ||
+        !['mode,operationId,sdp', 'mode,operationId,options,sdp'].includes(
+          Object.keys(payload).sort().join(','),
+        ) ||
+        (payload.mode !== 'responses' && payload.mode !== 'client') ||
         typeof payload.sdp !== 'string' ||
         !payload.sdp.startsWith('v=0') ||
         payload.sdp.length < 32 ||
@@ -234,16 +263,18 @@ export function createHttpApp(
           'start_limit',
           'Too many session starts. Wait one minute before trying again.',
         );
+      const options = parseOptions(payload.options, settings);
+      const selected = tools.select(options.enabledTools);
       starts.push(Date.now());
       owner.operations.add(payload.operationId);
       if (owner.operations.size > 32) owner.operations.delete(owner.operations.values().next().value!);
-      const session = new LiveSession(id, payload.mode as 'responses' | 'client', settings, gateway);
+      const session = new LiveSession(id, payload.mode, settings, gateway, options, selected);
       active = session;
       owner.current = { operation: payload.operationId, session };
       sessions.set(session.id, session);
       // Keep creation under server ownership if the browser cancels its fetch.
       res.once('close', () => {
-        if (!res.writableEnded) session.cancelStart();
+        if (!res.writableEnded) void session.stop('Startup cancelled');
       });
       void session.done.then(() => {
         if (active === session) active = undefined;
@@ -292,10 +323,20 @@ export function createHttpApp(
         ws.on('message', (raw) => {
           try {
             const value = record(JSON.parse(raw.toString()));
-            if (Object.keys(value).join(',') !== 'type' || value.type !== 'heartbeat') throw new Error();
-            session.beat();
+            const keys = Object.keys(value).sort().join(',');
+            if (keys === 'type' && value.type === 'heartbeat') session.beat();
+            else if (
+              keys === 'source,type' &&
+              value.type === 'video' &&
+              (value.source === null ||
+                value.source === 'camera' ||
+                value.source === 'screen' ||
+                value.source === 'window')
+            ) {
+              session.video(value.source);
+            } else throw new Error();
           } catch {
-            ws.close(1008, 'Only heartbeat messages are accepted');
+            ws.close(1008, 'Invalid browser event');
           }
         });
         ws.on('error', () => ws.close());
@@ -315,9 +356,10 @@ export function createHttpApp(
     async dispose() {
       shuttingDown = true;
       clearInterval(gc);
-      await Promise.all(
-        [...sessions.values()].filter((s) => !s.isTerminal).map((s) => s.stop('Server shutting down')),
-      );
+      await Promise.all([
+        tools.dispose(),
+        ...Array.from(sessions.values(), (s) => s.stop('Server shutting down')),
+      ]);
       for (const client of sockets.clients) client.close();
       sockets.close();
     },

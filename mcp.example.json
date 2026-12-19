@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "clock": {
+      "command": "node",
+      "args": ["scripts/example-mcp.ts"]
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
+      "disabled": true
+    }
+  }
+}

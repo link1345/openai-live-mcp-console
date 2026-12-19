@@ -1,5 +1,8 @@
 node_modules/
 dist/
+test-results/
+mcp.json
+mcp.local.json
 package-lock.json
 THIRD_PARTY_NOTICES.md
 LICENSE

@@ -3,6 +3,8 @@ dist/
 .env
 .env.*
 !.env.example
+mcp.json
+mcp.local.json
 *.log
 .DS_Store
 coverage/

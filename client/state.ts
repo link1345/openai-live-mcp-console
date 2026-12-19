@@ -1,4 +1,22 @@
-import type { ConsoleEvent, TranscriptGroup } from '../shared/types.ts';
+import { MAX_ENABLED_TOOLS } from '../shared/types.ts';
+import type { ConsoleEvent, Limits, McpServerInfo, TranscriptGroup, Usage } from '../shared/types.ts';
+
+export function selectionAfterDiscovery(
+  enabled: string[],
+  servers: McpServerInfo[],
+  initialized: ReadonlySet<string>,
+) {
+  const available = new Set(servers.flatMap((server) => server.tools.map((tool) => tool.id)));
+  const selection = enabled.filter((id) => !id.startsWith('mcp_') || available.has(id));
+  for (const server of servers) {
+    if (!server.enableToolsByDefault || server.error || initialized.has(server.name)) continue;
+    for (const tool of server.tools) {
+      if (selection.length >= MAX_ENABLED_TOOLS) return selection;
+      if (!selection.includes(tool.id)) selection.push(tool.id);
+    }
+  }
+  return selection;
+}
 
 export interface Activity {
   id: string;
@@ -11,9 +29,8 @@ export interface Activity {
 export interface ViewState {
   transcript: TranscriptGroup[];
   activities: Activity[];
-  seconds: number | null;
-  inputTokens: number;
-  outputTokens: number;
+  usage?: Usage;
+  limits?: Limits;
   final: boolean;
   reason: string;
   clipped: boolean;
@@ -22,15 +39,14 @@ export interface ViewState {
 export const emptyState = (): ViewState => ({
   transcript: [],
   activities: [],
-  seconds: 0,
-  inputTokens: 0,
-  outputTokens: 0,
   final: false,
   reason: '',
   clipped: false,
   seen: [],
 });
 export function reduceEvent(state: ViewState, event: ConsoleEvent): ViewState {
+  if (event.type === 'ready') return { ...state, limits: event.limits };
+  if (event.type === 'closing') return { ...state, reason: event.reason };
   if (event.type === 'transcript') {
     if (state.seen.includes(event.id)) return state;
     const transcript = [...state.transcript];
@@ -71,7 +87,7 @@ export function reduceEvent(state: ViewState, event: ConsoleEvent): ViewState {
       ...state,
       activities: previous
         ? state.activities.map((a) => (a.id === event.id ? activity : a))
-        : [...state.activities.slice(-15), activity],
+        : [...state.activities, activity],
     };
   }
   if (event.type === 'tool')
@@ -88,21 +104,13 @@ export function reduceEvent(state: ViewState, event: ConsoleEvent): ViewState {
       ...state,
       activities: state.activities.map((a) => (a.id === event.id ? { ...a, text: event.text } : a)),
     };
-  if (event.type === 'usage')
-    return {
-      ...state,
-      seconds: event.seconds,
-      inputTokens: event.inputTokens,
-      outputTokens: event.outputTokens,
-    };
+  if (event.type === 'usage') return { ...state, usage: event.usage };
   if (event.type === 'closed')
     return {
       ...state,
-      seconds: event.seconds,
-      inputTokens: Math.max(state.inputTokens, event.inputTokens),
-      outputTokens: Math.max(state.outputTokens, event.outputTokens),
+      usage: event.usage ?? (state.usage && { ...state.usage, incomplete: true }),
       final: event.finalized,
-      reason: event.reason,
+      reason: state.reason || event.reason,
     };
   return state;
 }
