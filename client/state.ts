@@ -95,7 +95,12 @@ export function reduceEvent(state: ViewState, event: ConsoleEvent): ViewState {
       ...state,
       activities: state.activities.map((a) =>
         a.id === event.delegationId
-          ? { ...a, tools: [...a.tools.filter((t) => t.id !== event.id), event] }
+          ? {
+              ...a,
+              tools: a.tools.some((t) => t.id === event.id)
+                ? a.tools.map((t) => (t.id === event.id ? event : t))
+                : [...a.tools, event],
+            }
           : a,
       ),
     };

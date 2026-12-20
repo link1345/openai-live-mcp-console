@@ -10,6 +10,39 @@ import { z } from 'zod';
 import { loadMcpConfig } from '../server/mcp-config.ts';
 import { ToolDirectory } from '../server/tools.ts';
 import { selectionAfterDiscovery } from '../client/state.ts';
+import { inputOrder, parallelGroups } from '../server/tool-batch.ts';
+
+test('Gua overlaps different controls but keeps press/release, reset and state reads ordered', () => {
+  const step = (name: string, args: Record<string, unknown>, server = 'gui-mcp') => ({
+    name,
+    order: inputOrder(server, name, args),
+  });
+  const batch = [
+    step('key_down', { code: 'KeyD' }),
+    step('key_down', { code: 'Space' }),
+    step('key_down', { code: 'KeyD' }, 'another'),
+    step('key_up', { code: 'KeyD' }),
+    step('key_up', { code: 'Space' }),
+    step('get_game_input_state', {}),
+    step('set_game_input_action', { actionId: 'move' }),
+    step('press_game_input_action', { actionId: 'jump' }),
+    step('release_game_input_action', { actionId: 'move' }),
+    step('release_all_game_inputs', {}),
+    step('get_ui_tree', {}),
+  ];
+  assert.deepEqual(
+    [...parallelGroups(batch, 8)].map((g) => g.map((t) => t.name)),
+    [
+      ['key_down', 'key_down', 'key_down'],
+      ['key_up', 'key_up'],
+      ['get_game_input_state'],
+      ['set_game_input_action', 'press_game_input_action'],
+      ['release_game_input_action'],
+      ['release_all_game_inputs'],
+      ['get_ui_tree'],
+    ],
+  );
+});
 
 test('only opted-in servers select tools on first load and refresh respects manual switches', () => {
   const make = (name: string, n: number, enableToolsByDefault?: boolean) => ({
@@ -121,16 +154,29 @@ test('real Streamable HTTP discovery, collision-free names, request headers, fil
   let description = 'Echo a short note';
   let invoked = 0;
   let requests = 0;
+  let unblock!: () => void;
+  const bothReceived = new Promise<void>((resolve) => {
+    unblock = resolve;
+  });
+  let pending = 0;
   const handler = createMcpHandler(() => {
     const mcp = new McpServer({ name: 'fixture', version: '1.0' });
-    mcp.registerTool('echo', { description, inputSchema: z.object({ text: z.string() }) }, ({ text }) => {
-      invoked++;
-      return {
-        content: [{ type: 'text', text }],
-        structuredContent: { answer: text },
-        _meta: { private: 'unpublished' },
-      };
-    });
+    mcp.registerTool(
+      'echo',
+      { description, inputSchema: z.object({ text: z.string() }) },
+      async ({ text }) => {
+        invoked++;
+        if (text.startsWith('parallel-')) {
+          if (++pending === 2) unblock();
+          await bothReceived;
+        }
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: { answer: text },
+          _meta: { private: 'unpublished' },
+        };
+      },
+    );
     mcp.registerTool('disabled', { inputSchema: z.object({}) }, () => ({ content: [] }));
     return mcp;
   });
@@ -201,12 +247,23 @@ test('real Streamable HTTP discovery, collision-free names, request headers, fil
   assert.equal(invoked, 1);
   const long = await tool.run({ text: '大'.repeat(5000) }, signal);
   assert.match(JSON.stringify(long.result), /truncated/);
+  // The fixture withholds both responses until it receives two concurrent calls.
+  const labels = ['parallel-a', 'parallel-b'];
+  const replies = await Promise.all(labels.map((text) => tool.run({ text }, signal)));
+  assert.deepEqual(
+    replies.map((r) => r.result),
+    labels.map((text) => ({
+      isError: false,
+      content: [text],
+      structuredContent: { answer: text },
+    })),
+  );
   await tools.close();
   description = 'Changed';
   const stale = directory.select([id]);
   t.after(() => stale.close());
   await assert.rejects(stale.open(signal), { code: 'tools_unavailable' });
-  assert.equal(invoked, 2);
+  assert.equal(invoked, 4);
 });
 
 test('server-side tool filtering also applies to stdio', async (t) => {
