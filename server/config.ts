@@ -1,6 +1,7 @@
 import type { Limits, Pricing } from '../shared/types.ts';
 import { INITIAL_SECONDS, MAX_FINITE_CALLS } from '../shared/types.ts';
 import { loadMcpConfig } from './mcp-config.ts';
+import { MAX_TOOL_BATCH_ITEMS } from './protocol.ts';
 
 export interface Settings extends Limits {
   apiKey: string;
@@ -10,6 +11,7 @@ export interface Settings extends Limits {
   prices: Pricing;
   mcp: ReturnType<typeof loadMcpConfig>;
   closeTimeoutMs: number;
+  maxParallelToolCalls: number;
 }
 export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): Settings {
   const integer = (key: string, fallback: number, min: number, max: number) => {
@@ -50,6 +52,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): Settings 
     port,
     origin: `http://127.0.0.1:${port}`,
     maxSessionSeconds: integer('MAX_SESSION_SECONDS', 3600, 1, 7200),
+    maxParallelToolCalls: integer('MAX_PARALLEL_TOOL_CALLS', 8, 1, MAX_TOOL_BATCH_ITEMS),
     maxToolCalls:
       env.MAX_TOOL_CALLS?.trim() === 'unlimited'
         ? 'unlimited'

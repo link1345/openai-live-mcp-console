@@ -5,8 +5,10 @@ import type { Settings } from './config.ts';
 import type { Gateway, Sideband } from './openai.ts';
 import type { SessionTools } from './tools.ts';
 import { UsageMeter } from './usage.ts';
+import { inputOrder, parallelGroups, parseToolArguments } from './tool-batch.ts';
 import { publicError, SampleError } from './errors.ts';
 import {
+  MAX_TOOL_BATCH_ITEMS,
   TranscriptLedger,
   boundFunctionOutputs,
   commentaryAppends,
@@ -104,7 +106,13 @@ export class LiveSession {
       this.abort.signal.throwIfAborted();
       attempted = true;
       const created = await this.gateway.create(
-        sessionConfiguration(this.mode, this.settings.backendModel, this.options, this.tools.definitions),
+        sessionConfiguration(
+          this.mode,
+          this.settings.backendModel,
+          this.options,
+          this.tools.definitions,
+          this.settings.maxParallelToolCalls,
+        ),
         sdp,
       );
       this.upstreamId = created.session.id;
@@ -307,67 +315,88 @@ export class LiveSession {
   }
 
   private async runTools(delegationId: string, requests: ToolRequest[]) {
-    const outputs: FunctionOutput[] = [];
-    for (const request of requests) {
-      const { call_id: id, name, arguments: raw } = request;
-      if (!this.publishUsage()) return;
-      if (!id || this.calls.has(id)) {
+    if (!this.publishUsage()) return;
+    if (requests.length > MAX_TOOL_BATCH_ITEMS) {
+      void this.stop('Too many tool calls in one response');
+      return;
+    }
+    const ids = new Set<string>();
+    for (const { call_id: id } of requests) {
+      if (!id || this.calls.has(id) || ids.has(id)) {
         void this.stop('Duplicate or missing tool call ID');
         return;
       }
-      if (this.options.maxToolCalls !== 'unlimited' && this.calls.size >= this.options.maxToolCalls) {
-        void this.stop('Tool call limit reached');
-        return;
+      ids.add(id);
+    }
+    const limit = this.options.maxToolCalls;
+    const remaining = limit === 'unlimited' ? requests.length : limit - this.calls.size;
+    const batch = requests.slice(0, remaining).map((request) => {
+      const tool = this.tools.get(request.name);
+      const args = parseToolArguments(request.arguments);
+      return { request, args, order: inputOrder(tool?.server, tool?.name, args) };
+    });
+    const outputs: FunctionOutput[] = [];
+    for (const group of parallelGroups(batch, this.settings.maxParallelToolCalls)) {
+      // Promise.all preserves request order regardless of completion order.
+      const results = await Promise.all(
+        group.map(({ request, args }) => this.runTool(delegationId, request, args)),
+      );
+      for (const result of results) {
+        if (!result) return;
+        outputs.push(result);
       }
-      // Reserve before any await. Invalid and failed calls also consume one slot.
-      this.calls.add(id);
-      const tool = this.tools.get(name);
-      let args: Record<string, unknown> | undefined;
-      try {
-        if (typeof raw === 'string' && Buffer.byteLength(raw) <= 16 * 1024) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
-        }
-      } catch {
-        /* Rejected below. Never pass malformed JSON to a tool. */
-      }
-      const start = performance.now();
-      const progress: ToolEvent = {
-        type: 'tool',
-        id,
-        delegationId,
-        name: tool?.name ?? name.slice(0, 80),
-        server: tool?.server ?? 'Not enabled',
-        arguments: args ?? {},
-        result: null,
-        status: 'running',
-        startedAt: Date.now(),
-        durationMs: null,
-      };
-      this.running.set(id, progress);
-      this.emit(progress);
-      let result: unknown = { error: 'Tool is disabled or arguments are invalid.' };
-      let failed = true;
-      if (tool && args) {
-        try {
-          const response = await tool.run(args, this.abort.signal);
-          result = response.result;
-          failed = Boolean(response.failed);
-        } catch {
-          result = { error: 'Tool failed, timed out or rejected the arguments.' };
-        }
-      }
-      if (!this.running.delete(id)) return;
-      this.emit({
-        ...progress,
-        result,
-        status: failed ? 'failed' : 'completed',
-        durationMs: performance.now() - start,
-      });
-      outputs.push({ type: 'function_call_output', call_id: id, output: JSON.stringify(result) });
     }
     if (!this.publishUsage()) return;
+    if (outputs.length < requests.length) {
+      void this.stop('Tool call limit reached');
+      return;
+    }
     return boundFunctionOutputs(outputs);
+  }
+
+  private async runTool(
+    delegationId: string,
+    { call_id: id, name }: ToolRequest,
+    args: Record<string, unknown> | undefined,
+  ): Promise<FunctionOutput | undefined> {
+    if (!this.publishUsage()) return;
+    // Reserve synchronously. Failed and invalid calls consume a slot too.
+    this.calls.add(id);
+    const tool = this.tools.get(name);
+    const start = performance.now();
+    const progress: ToolEvent = {
+      type: 'tool',
+      id,
+      delegationId,
+      name: tool?.name ?? name.slice(0, 80),
+      server: tool?.server ?? 'Not enabled',
+      arguments: args ?? {},
+      result: null,
+      status: 'running',
+      startedAt: Date.now(),
+      durationMs: null,
+    };
+    this.running.set(id, progress);
+    this.emit(progress);
+    let result: unknown = { error: 'Tool is disabled or arguments are invalid.' };
+    let failed = true;
+    if (tool && args) {
+      try {
+        const response = await tool.run(args, this.abort.signal);
+        result = response.result;
+        failed = Boolean(response.failed);
+      } catch {
+        result = { error: 'Tool failed, timed out or rejected the arguments.' };
+      }
+    }
+    if (!this.running.delete(id)) return;
+    this.emit({
+      ...progress,
+      result,
+      status: failed ? 'failed' : 'completed',
+      durationMs: performance.now() - start,
+    });
+    return { type: 'function_call_output', call_id: id, output: JSON.stringify(result) };
   }
 
   private receiveResponse(envelope: WireEvent) {
@@ -452,7 +481,7 @@ export class LiveSession {
             input,
             tools,
             tool_choice: tools.length ? 'auto' : 'none',
-            parallel_tool_calls: false,
+            parallel_tool_calls: this.settings.maxParallelToolCalls > 1,
             max_output_tokens: 512,
             store: false,
             include: ['reasoning.encrypted_content'],

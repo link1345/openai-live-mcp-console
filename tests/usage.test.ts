@@ -115,6 +115,9 @@ test('custom backend prices are explicit and invalid limits fail before startup'
   assert.equal(custom.prices.videoExtra, 0.03);
   assert.equal(custom.budgetUsd, 0.4);
   for (const bad of [
+    { MAX_PARALLEL_TOOL_CALLS: '0' },
+    { MAX_PARALLEL_TOOL_CALLS: '129' },
+    { MAX_PARALLEL_TOOL_CALLS: '1.5' },
     { MAX_TOOL_CALLS: '-1' },
     { MAX_BUDGET_USD: '0' },
     { MAX_SESSION_SECONDS: 'NaN' },

@@ -84,17 +84,24 @@ Use **Managed by Live** for tasks that require the backend to [see shared video 
 
 Both modes start with **180 seconds and $1**. In **Setup → Session limits**, enter up to **3600 seconds (60 minutes)** and **$50** before starting. **Reset limits** restores the initial values. Changes stay in the tab until reload. The server enforces the ceilings below. Lower ceilings also reduce the initial values. If you copied an older `.env`, update its `MAX_SESSION_SECONDS` and `MAX_BUDGET_USD` settings and restart the server to use the higher ceilings.
 
-| Setting                | Default        | Meaning                                                     |
-| ---------------------- | -------------- | ----------------------------------------------------------- |
-| `OPENAI_BACKEND_MODEL` | `gpt-5.4-mini` | Responses model for delegated tasks                         |
-| `MAX_SESSION_SECONDS`  | `3600`         | 1–7,200 seconds, counted from Live session creation         |
-| `MAX_TOOL_CALLS`       | `24`           | 0–512 calls or `unlimited`. Zero disables all tools.        |
-| `MAX_BUDGET_USD`       | `50`           | Estimated per-session cost, above the initialization charge |
-| `PORT`                 | `3000`         | HTTP port on `127.0.0.1`                                    |
+| Setting                   | Default        | Meaning                                                                |
+| ------------------------- | -------------- | ---------------------------------------------------------------------- |
+| `OPENAI_BACKEND_MODEL`    | `gpt-5.4-mini` | Responses model for delegated tasks                                    |
+| `MAX_SESSION_SECONDS`     | `3600`         | 1–7,200 seconds, counted from Live session creation                    |
+| `MAX_TOOL_CALLS`          | `24`           | 0–512 calls or `unlimited`. Zero disables all tools.                   |
+| `MAX_PARALLEL_TOOL_CALLS` | `8`            | 1–128 simultaneous calls per group. Set to 1 for sequential execution. |
+| `MAX_BUDGET_USD`          | `50`           | Estimated per-session cost, above the initialization charge            |
+| `PORT`                    | `3000`         | HTTP port on `127.0.0.1`                                               |
 
 The server requests shutdown when the time or estimated budget is reached. It also stops if the backend requests another call beyond a finite tool limit. Failed and rejected attempts count. A tool can finish at the limit so the backend can still explain its result.
 
 Set `MAX_TOOL_CALLS=unlimited` in `.env` to allow unlimited executions per session. Clear **Unlimited tool calls** in **Setup** to apply a numeric limit for a conversation. Both modes allow one request to continue through multiple rounds of tool use until the backend answers or a session limit applies. Each continuation can incur additional token charges. Time and budget limits remain in force. The console accepts up to 128 delegations per session with a finite call limit, or 128 concurrent delegations in unlimited mode. It allows one active session and six starts per minute. There is no automatic reconnect.
+
+### Parallel tools
+
+Both delegation modes let the model request several independent tools in one response. The console sends them concurrently in groups of up to eight by default, including calls to the same MCP server. Each call consumes one slot in the session total. Activity shows individual completion times. Results go back in request order, with one continuation after the full response's tools finish. A server can still queue work internally.
+
+For Gua, moving and jumping can run together. Operations on the same physical key, game action, gamepad button or axis, and pointer operations keep their order. Reading held inputs, releasing all inputs and resetting a gamepad run separately. Other dependencies must be expressed in separate model rounds. If a server requires all operations to run in order, set `MAX_PARALLEL_TOOL_CALLS=1` and restart. Separate delegations remain queued so their continuations stay isolated.
 
 ### How the estimate works
 

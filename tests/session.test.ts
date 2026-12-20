@@ -29,8 +29,17 @@ const envelope = (event: WireEvent, delegation_id = 'd1') => ({
 const completion = (id: string, output: unknown[] = [], tokens: unknown = usage) =>
   envelope({ type: 'response.completed', response: { id, output, usage: tokens } });
 
-async function fixture(t: TestContext, mode: Mode, patch: Partial<SessionOptions> = {}, useMcp = false) {
-  const settings = settingsFromEnv({ MCP_CONFIG_PATH: 'mcp.example.json' });
+async function fixture(
+  t: TestContext,
+  mode: Mode,
+  patch: Partial<SessionOptions> = {},
+  useMcp = false,
+  parallel?: number,
+) {
+  const settings = settingsFromEnv({
+    MCP_CONFIG_PATH: 'mcp.example.json',
+    MAX_PARALLEL_TOOL_CALLS: parallel?.toString(),
+  });
   settings.closeTimeoutMs = 40;
   const directory = new ToolDirectory(settings.mcp.servers);
   const id = useMcp
@@ -92,6 +101,122 @@ async function fixture(t: TestContext, mode: Mode, patch: Partial<SessionOptions
 }
 
 for (const mode of ['responses', 'client'] as const) {
+  test(`${mode} overlaps calls, keeps a failed result and continues once in request order`, async (t) => {
+    const f = await fixture(t, mode);
+    const started: string[] = [];
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    f.tools.get(f.id)!.run = async ({ id }) => {
+      started.push(String(id));
+      if (id === 'first') await gate;
+      if (id === 'second') throw new Error('failed');
+      return { result: id };
+    };
+    const batch = ['first', 'second', 'third'].map((id) => call(id, f.id, { id }));
+    f.responses.push(
+      { status: 'completed', usage, output: batch },
+      { status: 'completed', usage, output: [], output_text: 'ok' },
+    );
+    f.session.receive(delegation(mode));
+    f.session.receive(completion('r1', batch));
+    await setImmediate();
+    const settings =
+      mode === 'responses'
+        ? (f.created.delegation as { responses: Record<string, unknown> }).responses
+        : f.requests[0];
+    assert.equal(settings.parallel_tool_calls, true);
+    assert.deepEqual(started, ['first', 'second', 'third']);
+    assert.deepEqual(
+      f.view().activities[0].tools.map((c) => c.status),
+      ['running', 'failed', 'completed'],
+    );
+    assert.equal(f.sent.length, 0);
+    finish();
+    await setImmediate();
+    const outputs =
+      mode === 'responses'
+        ? f.sent.filter((e) => e.type === 'response.item.create').map((e) => e.item)
+        : (f.requests[1].input as unknown[]).slice(-3);
+    assert.deepEqual(
+      outputs.map((item) => (item as { call_id: string }).call_id),
+      started,
+    );
+    assert.deepEqual(
+      f.view().activities[0].tools.map((c) => c.id),
+      started,
+    );
+    assert.equal(f.view().usage?.toolCalls, 3);
+    if (mode === 'responses') assert.equal(f.sent.filter((e) => e.type === 'response.create').length, 1);
+    else assert.equal(f.requests.length, 2);
+  });
+
+  test(`${mode} cancellation aborts both in-flight tools and never starts queued work`, async (t) => {
+    const f = await fixture(t, mode, {}, false, 2);
+    let aborted = 0;
+    f.tools.get(f.id)!.run = (_, signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            aborted++;
+            resolve({ result: 'late' });
+          },
+          { once: true },
+        );
+      });
+    const batch = [call('a'), call('b'), call('c')];
+    f.responses.push({ status: 'completed', usage, output: batch });
+    f.session.receive(delegation(mode));
+    f.session.receive(completion('r1', batch));
+    await setImmediate();
+    assert.equal(f.view().activities[0].tools.length, 2);
+    void f.session.stop();
+    await setImmediate();
+    assert.equal(aborted, 2);
+    assert.deepEqual(
+      f.view().activities[0].tools.map((c) => c.status),
+      ['failed', 'failed'],
+    );
+    assert.deepEqual(
+      f.sent.map((e) => e.type),
+      ['session.close'],
+    );
+  });
+
+  test(`${mode} setting concurrency to one disables parallel requests and execution`, async (t) => {
+    const f = await fixture(t, mode, {}, false, 1);
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    f.tools.get(f.id)!.run = async () => {
+      await gate;
+      return { result: 'done' };
+    };
+    const batch = [call('a'), call('b')];
+    f.responses.push(
+      { status: 'completed', usage, output: batch },
+      { status: 'completed', usage, output: [], output_text: 'ok' },
+    );
+    f.session.receive(delegation(mode));
+    f.session.receive(completion('r1', batch));
+    await setImmediate();
+    const settings =
+      mode === 'responses'
+        ? (f.created.delegation as { responses: Record<string, unknown> }).responses
+        : f.requests[0];
+    assert.equal(settings.parallel_tool_calls, false);
+    assert.equal(f.view().activities[0].tools.length, 1);
+    finish();
+    await setImmediate();
+    assert.deepEqual(
+      f.view().activities[0].tools.map((c) => c.status),
+      ['completed', 'completed'],
+    );
+  });
+
   for (const limit of ['unlimited', 6] as const) {
     test(`${mode} with limit ${limit} completes six sequential tools in a single delegation`, async (t) => {
       const f = await fixture(t, mode, { maxToolCalls: limit });
